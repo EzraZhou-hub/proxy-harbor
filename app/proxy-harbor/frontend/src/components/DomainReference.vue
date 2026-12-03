@@ -18,8 +18,7 @@ const count = catalog.groups.reduce((sum, group) => sum + group.domains.length, 
 </template>
 
 <style scoped>
-summary { cursor: pointer; font-weight: 600; }
-.domain-reference p { margin-top: 14px; }
+.domain-reference p { max-width: 42em; margin-top: 12px; }
 .domain-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 18px; margin-top: 18px; }
 ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.65; }
 code { overflow-wrap: anywhere; }

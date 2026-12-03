@@ -127,7 +127,8 @@ test('diagnostics distinguish an exit retry from an expired verification', async
  let state = {
   available: true, state: 'monitoring', applicationId: 'fixture', reason: 'proxy_only',
   directory: 'fixture', proxyExit: '1.1.1.1', lastExitSuccessAt: '2026-11-26T03:42:00Z',
-  exitState: 'retrying', exitStopCause: '', detail: '本轮出口核验失败，正在复核固定代理出口。',
+  exitState: 'retrying', exitFailures: 2, exitFailureLimit: 3, exitStopCause: '',
+  detail: '本轮出口核验失败，正在复核固定代理出口（2/3 轮）。',
  }
  await page.route('**/wails/runtime', async route => {
   const { args } = route.request().postDataJSON()
@@ -140,9 +141,9 @@ test('diagnostics distinguish an exit retry from an expired verification', async
  await expect(page.getByText('上次核验通过', { exact: true })).toBeVisible()
  state = {
   ...state, state: 'stopped', exitState: 'failed', reason: 'exit_unverified',
-  exitStopCause: 'verification_expired', detail: '距上次成功核验已满 30 秒，已触发断开。',
+  exitStopCause: 'verification_expired', detail: '距上次成功核验已满 60 秒，已触发断开。',
  }
- await expect(page.getByText('距上次成功核验已满 30 秒，已触发断开。', { exact: true })).toBeVisible()
+ await expect(page.getByText('距上次成功核验已满 60 秒，已触发断开。', { exact: true })).toBeVisible()
 })
 
 test('saving new settings keeps the active session values visible', async ({ page }) => {

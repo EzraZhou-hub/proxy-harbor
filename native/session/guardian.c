@@ -30,10 +30,19 @@ static CLAUDE_TAKEOVER takeover;
 #define BASE_RULES 6
 #define MAX_CONDITIONS 4
 #define DEFAULT_PROXY_PORT 10808
-#define EXIT_ATTEMPT_MS 3000
+// A probe opens a brand-new tunnel through the local proxy, so it measures the
+// worst case: proxy CONNECT, a fresh outbound connection to the node, name
+// resolution at the node and TLS. Five seconds keeps normal jitter from reading
+// as a hard failure. The retry waits long enough to sample a different moment
+// instead of repeating the same stall, and only the third consecutive failed
+// round stops the session. An address mismatch is still fatal on the first
+// round: tolerance covers unreachable probes, never a different exit.
+#define EXIT_ATTEMPT_MS 5000
 #define EXIT_INTERVAL_MS 10000
-#define EXIT_RETRY_MS 1000
-#define EXIT_MAX_AGE_MS 30000
+#define EXIT_RETRY_MS 4000
+#define EXIT_MAX_AGE_MS 60000
+#define EXIT_FAILURE_LIMIT 3
+#define EXIT_HISTORY 6
 // The client image may reach loopback for local preview servers and MCP
 // bridges. Neither address leaves the host, so the explicit proxy still owns
 // every off-host path. IPv6 needs explicit entries because localhost can
@@ -81,6 +90,18 @@ static struct exit_health {
     unsigned failures;
     enum exit_fault fault;
 } exit_health;
+// A single round is overwritten on every probe, which left earlier incidents
+// with no trace of whether one stall or a real outage stopped the session. The
+// ring buffer keeps the recent rounds so a restart can be explained afterwards.
+static SRWLOCK exit_history_lock = SRWLOCK_INIT;
+static struct exit_history_entry {
+    char checked[32];
+    DWORD error;
+    DWORD elapsed;
+    unsigned failures;
+    BOOL matches;
+} exit_history[EXIT_HISTORY];
+static unsigned exit_history_count, exit_history_next;
 static SESSION_TCP_PEER unexpected_peer;
 static BOOL diagnostics_pending;
 #ifdef PH_CLAUDE_MSIX
@@ -156,7 +177,7 @@ static void status(const char *state, const char *reason) {
               "\"blockDirection\":\"%s\","
               "\"blockedProtocol\":%u,\"blockedRemotePort\":%u,"
               "\"blockedRemoteAddress\":\"%s\","
-              "\"exitState\":\"%s\",\"exitFailures\":%u,"
+              "\"exitState\":\"%s\",\"exitFailures\":%u,\"exitFailureLimit\":%u,"
               "\"exitStopCause\":\"%s\",\"lastExitSuccessAt\":\"%s\","
               "\"unexpectedPeerPid\":%lu,\"unexpectedPeerFamily\":%u,"
               "\"unexpectedPeerPort\":%u,\"jobQueryRetries\":%lu,"
@@ -168,7 +189,8 @@ static void status(const char *state, const char *reason) {
               observed_exit, tun_index, expected_exit, proxy_port, blocked_at, blocked_filter,
               block_direction, blocked_protocol, blocked_remote_port,
               blocked_remote[0] ? blocked_remote : "unknown",
-              exit_state(health), health.failures, exit_stop_cause(health.fault), last_success,
+              exit_state(health), health.failures, EXIT_FAILURE_LIMIT,
+              exit_stop_cause(health.fault), last_success,
               unexpected_peer.pid, unexpected_peer.family, unexpected_peer.remote_port,
               SessionJobQueryRetries(), now.wYear,
               now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
@@ -1059,7 +1081,7 @@ static struct exit_health record_exit_round(BOOL initial, BOOL success, BOOL mis
                 exit_health.fault = EXIT_MISMATCH;
             else if (initial)
                 exit_health.fault = EXIT_START_FAILED;
-            else if (exit_health.failures >= 2)
+            else if (exit_health.failures >= EXIT_FAILURE_LIMIT)
                 exit_health.fault = EXIT_REPEATED_FAILURE;
         }
     }
@@ -1070,12 +1092,48 @@ static struct exit_health record_exit_round(BOOL initial, BOOL success, BOOL mis
     return health;
 }
 
+static void record_exit_history(const SYSTEMTIME *checked_at, DWORD error, DWORD elapsed,
+                                BOOL matches, unsigned failures) {
+    char stamp[32];
+    exit_timestamp(stamp, checked_at);
+    AcquireSRWLockExclusive(&exit_history_lock);
+    struct exit_history_entry *entry = &exit_history[exit_history_next];
+    memcpy(entry->checked, stamp, sizeof(entry->checked));
+    entry->error = error;
+    entry->elapsed = elapsed;
+    entry->matches = matches;
+    entry->failures = failures;
+    exit_history_next = (exit_history_next + 1) % EXIT_HISTORY;
+    if (exit_history_count < EXIT_HISTORY)
+        ++exit_history_count;
+    ReleaseSRWLockExclusive(&exit_history_lock);
+}
+
+static void write_exit_history(char *out, size_t size) {
+    size_t used = 0;
+    out[0] = 0;
+    AcquireSRWLockShared(&exit_history_lock);
+    unsigned count = exit_history_count;
+    unsigned first = (exit_history_next + EXIT_HISTORY - count) % EXIT_HISTORY;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct exit_history_entry *entry = &exit_history[(first + i) % EXIT_HISTORY];
+        int written = sprintf_s(out + used, size - used,
+            "%s{\"checkedAt\":\"%s\",\"error\":%lu,\"elapsedMs\":%lu,\"matchesExpected\":%s,\"failures\":%u}",
+            i ? "," : "", entry->checked, entry->error, entry->elapsed,
+            entry->matches ? "true" : "false", entry->failures);
+        if (written < 0)
+            break;
+        used += (size_t)written;
+    }
+    ReleaseSRWLockShared(&exit_history_lock);
+}
+
 static void write_exit_report(const char *observed, DWORD error, BOOL matches,
                               const struct exit_report *report, const SYSTEMTIME *checked_at,
                               const struct exit_health *health) {
     if (!directory[0])
         return;
-    char checked[32], last_success[32], attempts[320] = "", result[1024];
+    char checked[32], last_success[32], attempts[320] = "", history[900], result[2048];
     exit_timestamp(checked, checked_at);
     exit_timestamp(last_success, &health->last_success_at);
     size_t used = 0;
@@ -1089,14 +1147,15 @@ static void write_exit_report(const char *observed, DWORD error, BOOL matches,
             return;
         used += (size_t)written;
     }
+    write_exit_history(history, sizeof(history));
     sprintf_s(result, sizeof(result),
         "{\"proxySucceeded\":%s,\"proxyError\":%lu,\"path\":\"explicit_proxy_only\","
         "\"expected\":\"%s\",\"observed\":\"%s\",\"matchesExpected\":%s,\"failures\":%u,"
-        "\"checkedAt\":\"%s\",\"lastSuccessAt\":\"%s\",\"stopCause\":\"%s\","
-        "\"elapsedMs\":%lu,\"attempts\":[%s]}\n",
+        "\"failureLimit\":%u,\"checkedAt\":\"%s\",\"lastSuccessAt\":\"%s\",\"stopCause\":\"%s\","
+        "\"elapsedMs\":%lu,\"attempts\":[%s],\"history\":[%s]}\n",
         error ? "false" : "true", error, expected_exit, error ? "" : observed,
-        matches ? "true" : "false", health->failures, checked, last_success,
-        exit_stop_cause(health->fault), report->elapsed, attempts);
+        matches ? "true" : "false", health->failures, EXIT_FAILURE_LIMIT, checked,
+        last_success, exit_stop_cause(health->fault), report->elapsed, attempts, history);
     if (write_file(L"exit-check.tmp", result)) {
         wchar_t from[1200], to[1200];
         path_for(from, ARRAYSIZE(from), L"exit-check.tmp");
@@ -1141,6 +1200,7 @@ static BOOL exit_ok(BOOL initial, DWORD *startup_error) {
         if (health.fault == EXIT_HEALTHY)
             strcpy_s(observed_exit, 64, observed);
     }
+    record_exit_history(&checked_at, error, report.elapsed, !error && !mismatch, health.failures);
     write_exit_report(observed, error, !error && !mismatch, &report, &checked_at, &health);
     return health.fault == EXIT_HEALTHY;
 }

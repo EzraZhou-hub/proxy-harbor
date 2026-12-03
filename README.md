@@ -2,7 +2,7 @@
 
 Proxy Harbor 是面向官方 Claude Desktop 的 Windows x64 会话保护工具。它复用已有的 v2rayN，在启动前核对指定代理的公网 IPv4，运行中通过 Windows Filtering Platform（WFP）限制 Claude 主程序的联网路径并持续核验出口。
 
-**当前版本 1.2.5** · [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) · [开发与构建](app/proxy-harbor/README.md) · [文档索引](docs/README.md) · [MIT 许可证](LICENSE)
+**当前版本 1.2.6** · [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) · [开发与构建](app/proxy-harbor/README.md) · [文档索引](docs/README.md) · [MIT 许可证](LICENSE)
 
 ## 安装条件
 
@@ -13,13 +13,13 @@ Proxy Harbor 是面向官方 Claude Desktop 的 Windows x64 会话保护工具�
 
 ## 安装、升级与卸载
 
-在 [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) 查看已发布的资产。1.2.5 的 Windows x64 安装包名为 `Proxy-Harbor-1.2.5-win-x64-setup.exe`。从源码打包时，安装包与同名 `.sha256` 生成在 `app/proxy-harbor/bin/release-1.2.5/`。
+在 [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) 查看已发布的资产。1.2.6 的 Windows x64 安装包名为 `Proxy-Harbor-1.2.6-win-x64-setup.exe`。从源码打包时，安装包与同名 `.sha256` 生成在 `app/proxy-harbor/bin/release-1.2.6/`。
 
 安装包未签名。下载安装包和校验文件后，可以用 PowerShell 对比两条命令输出的 SHA-256。
 
 ```powershell
-Get-FileHash .\Proxy-Harbor-1.2.5-win-x64-setup.exe -Algorithm SHA256
-Get-Content .\Proxy-Harbor-1.2.5-win-x64-setup.exe.sha256
+Get-FileHash .\Proxy-Harbor-1.2.6-win-x64-setup.exe -Algorithm SHA256
+Get-Content .\Proxy-Harbor-1.2.6-win-x64-setup.exe.sha256
 ```
 
 运行安装包后，从开始菜单打开 Proxy Harbor。默认安装路径为 `C:\Program Files\Proxy Harbor`。

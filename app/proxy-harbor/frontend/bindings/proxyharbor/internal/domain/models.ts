@@ -74,6 +74,7 @@ export interface ManagedSession {
     "lastExitSuccessAt": string;
     "exitState": string;
     "exitFailures": number;
+    "exitFailureLimit": number;
     "exitStopCause": string;
     "tunIndex": number;
     "updatedAt": string;

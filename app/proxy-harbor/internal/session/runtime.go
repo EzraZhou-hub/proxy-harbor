@@ -166,13 +166,16 @@ func (r *Runtime) statusLocked() domain.ManagedSession {
 	s.Detail = reasonText[s.Reason]
 	if s.State == "monitoring" && s.ExitState == "retrying" {
 		s.Detail = "本轮出口核验失败，正在复核固定代理出口。"
+		if s.ExitFailureLimit > 0 && s.ExitFailures > 0 {
+			s.Detail = fmt.Sprintf("本轮出口核验失败，正在复核固定代理出口（%d/%d 轮）。", s.ExitFailures, s.ExitFailureLimit)
+		}
 	}
 	if s.Reason == "exit_unverified" {
 		switch s.ExitStopCause {
 		case "consecutive_failures":
-			s.Detail = "连续两轮无法核对代理出口，已触发断开。"
+			s.Detail = "连续三轮无法核对代理出口，已触发断开。"
 		case "verification_expired":
-			s.Detail = "距上次成功核验已满 30 秒，已触发断开。"
+			s.Detail = "距上次成功核验已满 60 秒，已触发断开。"
 		}
 	}
 	if s.State == "blocking" {

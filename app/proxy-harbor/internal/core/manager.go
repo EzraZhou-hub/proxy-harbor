@@ -87,7 +87,7 @@ func (m *Manager) snapshotLocked() domain.Snapshot {
 		_, recoverable := m.repository.(recoveryRepository)
 		startup.CanReset = recoverable && errors.Is(m.loadError, domain.ErrInvalidConfig)
 	}
-	return domain.Snapshot{Version: "1.2.5", Startup: startup, Config: config, ConfigPath: m.repository.Path(), Engine: m.engine.Describe(),
+	return domain.Snapshot{Version: "1.2.6", Startup: startup, Config: config, ConfigPath: m.repository.Path(), Engine: m.engine.Describe(),
 		Protection: domain.ProtectionStatus{State: "unavailable", CanStart: false, Blockers: blockers}, Environment: m.environment,
 		Checks: diagnostics.PendingChecks(), Logs: append([]domain.LogEntry{}, m.logs...)}
 }
