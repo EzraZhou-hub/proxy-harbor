@@ -7,6 +7,15 @@
 
 static const wchar_t name[] = L"Proxy Harbor session system DNS guard v1";
 
+// Remote ports blocked for every caller, on IPv4 and IPv6 alike. 53 is
+// traditional DNS, 853 is DNS-over-TLS, 5353 is mDNS, 5355 is LLMNR, 137
+// is the NetBIOS name service, and 3544 is Teredo tunnelling, which would
+// otherwise carry IPv6 (and its own name lookups) over UDP past an
+// IPv4-only proxy. The ALE connect layers match TCP and UDP, so one port
+// condition covers both transports; there is no per-protocol rule to add.
+static const UINT16 system_dns_ports[SYSTEM_DNS_PORT_COUNT] = {
+    53, 853, 5353, 5355, 137, 3544};
+
 static void make_filter(SYSTEM_DNS_GUARD *g, unsigned index, FWPM_FILTER0 *f,
                         FWPM_FILTER_CONDITION0 c[2]) {
     ZeroMemory(f, sizeof(*f));
@@ -23,13 +32,13 @@ static void make_filter(SYSTEM_DNS_GUARD *g, unsigned index, FWPM_FILTER0 *f,
     f->action.type = FWP_ACTION_BLOCK;
     f->weight.type = FWP_UINT8;
     f->weight.uint8 = 15;
-    f->numFilterConditions = index < 4 ? 1 : 2;
+    f->numFilterConditions = index < SYSTEM_DNS_PORT_COUNT * 2 ? 1 : 2;
     f->filterCondition = c;
     c[0].matchType = FWP_MATCH_EQUAL;
-    if (index < 4) {
+    if (index < SYSTEM_DNS_PORT_COUNT * 2) {
         c[0].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
         c[0].conditionValue.type = FWP_UINT16;
-        c[0].conditionValue.uint16 = index < 2 ? 53 : 853;
+        c[0].conditionValue.uint16 = system_dns_ports[index / 2];
     } else {
         c[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         c[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;

@@ -2,7 +2,16 @@
 #include <windows.h>
 #include <fwpmu.h>
 
-#define SYSTEM_DNS_RULES 6
+// Port rules come in IPv4/IPv6 pairs, one pair per entry in
+// system_dns_ports (system_dns.c): traditional DNS, DNS-over-TLS, mDNS,
+// LLMNR, NetBIOS name service and Teredo. The last two rules bind the
+// Dnscache service identity itself on every port. Blocking the port on
+// both stacks is what keeps a managed child from resolving directly when
+// it bypasses the Dnscache service; the service rules alone cannot do
+// that, because the shared service answers on behalf of any caller.
+#define SYSTEM_DNS_PORT_COUNT 6
+#define SYSTEM_DNS_SERVICE_RULES 2
+#define SYSTEM_DNS_RULES (SYSTEM_DNS_PORT_COUNT * 2 + SYSTEM_DNS_SERVICE_RULES)
 typedef struct {
     HANDLE engine;
     GUID session;

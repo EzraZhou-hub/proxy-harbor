@@ -30,6 +30,14 @@ static CLAUDE_TAKEOVER takeover;
 #define BASE_RULES 6
 #define MAX_SESSION_RULES 10
 #define MAX_CONDITIONS 4
+// In current-user takeover the session identity is the user's own SID, so
+// a SID-only rule would block every program the user runs. Child
+// processes are therefore covered per image instead: each distinct
+// descendant image of the managed root gets the same rule set as the
+// root, scoped to image + session SID. Slots in the filter-key space
+// start at image_count, so component filters never collide with the
+// root image, the emergency set or the proxy-owner filters.
+#define MAX_COMPONENTS 32
 #define DEFAULT_PROXY_PORT 10808
 // A probe opens a brand-new tunnel through the local proxy, so it measures the
 // worst case: proxy CONNECT, a fresh outbound connection to the node, name
@@ -63,6 +71,10 @@ static HANDLE engine, parent, job, lock_file, proxy_process, tun_process, proxy_
 static FWP_BYTE_BLOB *app_ids[MAX_IMAGES];
 static UINT64 filter_ids[MAX_IMAGES * MAX_SESSION_RULES];
 static unsigned installed;
+static FWP_BYTE_BLOB *component_app_ids[MAX_COMPONENTS];
+static wchar_t component_paths[MAX_COMPONENTS][1024];
+static unsigned component_count;
+static ULONGLONG component_scan_due;
 static NET_LUID tun_luid;
 static NET_IFINDEX tun_index;
 static BOOL lab, events_saved, emergency;
@@ -163,7 +175,7 @@ static void exit_timestamp(char out[32], const SYSTEMTIME *time) {
                   time->wMonth, time->wDay, time->wHour, time->wMinute, time->wSecond);
 }
 static void status(const char *state, const char *reason) {
-    char json[1280], last_success[32];
+    char json[1536], last_success[32];
     SYSTEMTIME now;
     struct exit_health health = exit_snapshot();
     exit_timestamp(last_success, &health.last_success_at);
@@ -172,7 +184,8 @@ static void status(const char *state, const char *reason) {
               "{\"state\":\"%s\",\"reason\":\"%s\",\"error\":%lu,\"pid\":%lu,"
               "\"guardianPid\":%lu,\"guardianCreated\":%llu,"
               "\"supervisorThreadId\":%lu,"
-              "\"filterCount\":%u,\"proxyExit\":\"%s\",\"tunIndex\":%lu,"
+              "\"filterCount\":%u,\"componentImages\":%u,"
+              "\"proxyExit\":\"%s\",\"tunIndex\":%lu,"
               "\"expectedProxyIPv4\":\"%s\",\"v2rayNHTTPPort\":%u,"
               "\"blockedAt\":\"%s\",\"blockedFilterId\":\"%llu\","
               "\"blockDirection\":\"%s\","
@@ -187,6 +200,7 @@ static void status(const char *state, const char *reason) {
               "\"ipv6\":\"%s\"}\n",
               state, reason, error_code, child_pid, GetCurrentProcessId(),
               creation(GetCurrentProcess()), GetCurrentThreadId(), installed + dns_guard.count,
+              component_count,
               observed_exit, tun_index, expected_exit, proxy_port, blocked_at, blocked_filter,
               block_direction, blocked_protocol, blocked_remote_port,
               blocked_remote[0] ? blocked_remote : "unknown",
@@ -403,6 +417,12 @@ static BOOL equal_condition(const FWPM_FILTER_CONDITION0 *a,
     }
     return FALSE;
 }
+static FWP_BYTE_BLOB *filter_app_id(unsigned slot) {
+    if (slot < image_count)
+        return app_ids[slot];
+    unsigned index = slot - image_count;
+    return index < MAX_COMPONENTS ? component_app_ids[index] : NULL;
+}
 static void make_filter(unsigned image, unsigned rule, FWPM_FILTER0 *filter,
                         FWPM_FILTER_CONDITION0 conditions[MAX_CONDITIONS]) {
     ZeroMemory(filter, sizeof(*filter));
@@ -428,7 +448,7 @@ static void make_filter(unsigned image, unsigned rule, FWPM_FILTER0 *filter,
     conditions[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
     conditions[0].matchType = FWP_MATCH_EQUAL;
     conditions[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
-    conditions[0].conditionValue.byteBlob = app_ids[image];
+    conditions[0].conditionValue.byteBlob = filter_app_id(image);
     if (user_identity && !current_user) {
         conditions[0].fieldKey = FWPM_CONDITION_ALE_USER_ID;
         conditions[0].conditionValue.type = FWP_SECURITY_DESCRIPTOR_TYPE;
@@ -623,6 +643,182 @@ static DWORD install(BOOL block_all) {
     }
     return e;
 }
+// Persist the covered component images inside the session directory so a
+// later recovery pass can rebuild the same app IDs and remove or verify
+// exactly the filters this session installed, even after a crash.
+static DWORD record_components(void) {
+    wchar_t path[1200];
+    path_for(path, 1200, L"component-rules.txt");
+    FILE *file = NULL;
+    if (_wfopen_s(&file, path, L"wt, ccs=UTF-8") || !file)
+        return ERROR_WRITE_FAULT;
+    DWORD error = 0;
+    for (unsigned i = 0; i < component_count && !error; ++i)
+        if (fputws(component_paths[i], file) == WEOF ||
+            fputws(L"\n", file) == WEOF)
+            error = ERROR_WRITE_FAULT;
+    if (fclose(file) && !error)
+        error = ERROR_WRITE_FAULT;
+    return error;
+}
+static DWORD load_components(void) {
+    wchar_t path[1200];
+    path_for(path, 1200, L"component-rules.txt");
+    FILE *file = NULL;
+    if (_wfopen_s(&file, path, L"rt, ccs=UTF-8") || !file)
+        return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
+                       GetLastError() == ERROR_FILE_NOT_FOUND
+                   ? 0
+                   : ERROR_INVALID_DATA;
+    DWORD error = 0;
+    wchar_t line[1024];
+    while (!error && fgetws(line, 1024, file)) {
+        line[wcscspn(line, L"\r\n")] = 0;
+        if (!line[0])
+            continue;
+        BOOL known = FALSE;
+        for (unsigned i = 0; i < component_count; ++i)
+            known = known || !_wcsicmp(component_paths[i], line);
+        if (known)
+            continue;
+        if (component_count >= MAX_COMPONENTS) {
+            error = ERROR_MORE_DATA;
+            break;
+        }
+        unsigned index = component_count;
+        wcscpy_s(component_paths[index], 1024, line);
+        error = FwpmGetAppIdFromFileName0(component_paths[index],
+                                          &component_app_ids[index]);
+        if (!error)
+            ++component_count;
+    }
+    fclose(file);
+    return error;
+}
+static DWORD install_component_slot(unsigned index, BOOL block_all) {
+    DWORD e = FwpmTransactionBegin0(engine, 0);
+    if (e)
+        return e;
+    unsigned start = block_all ? BASE_RULES : 0;
+    unsigned end = block_all ? rule_limit() : BASE_RULES;
+    unsigned slot = image_count + index;
+    for (unsigned r = start; !e && r < end; ++r) {
+        FWPM_FILTER0 f;
+        FWPM_FILTER_CONDITION0 c[MAX_CONDITIONS];
+        make_filter(slot, r, &f, c);
+        e = FwpmFilterAdd0(engine, &f, NULL,
+                           &filter_ids[slot * MAX_SESSION_RULES + r]);
+    }
+    if (!e)
+        e = FwpmTransactionCommit0(engine);
+    if (e)
+        FwpmTransactionAbort0(engine);
+    else
+        installed += end - start;
+    return e;
+}
+// Give one newly discovered component image the full session rule set:
+// non-loopback IPv4 blocked, non-TCP IPv4 blocked, TCP limited to the
+// proxy port on loopback, non-loopback IPv6 blocked on connect and on
+// receive-accept. This is the same set the root image gets from
+// install(FALSE), so a child cannot fall back to a direct IPv4 route, a
+// direct IPv6 route (including IPv4-mapped, NAT64, 6to4 or Teredo
+// destinations, which are all non-loopback IPv6 remote addresses), or a
+// Happy Eyeballs IPv6 attempt: the IPv6 attempt is blocked and only the
+// IPv4 path to the local proxy can succeed.
+static DWORD add_component(const wchar_t *path) {
+    for (unsigned i = 0; i < component_count; ++i)
+        if (!_wcsicmp(component_paths[i], path))
+            return 0;
+    if (component_count >= MAX_COMPONENTS)
+        return ERROR_MORE_DATA;
+    unsigned index = component_count;
+    wcscpy_s(component_paths[index], 1024, path);
+    DWORD error = FwpmGetAppIdFromFileName0(component_paths[index],
+                                            &component_app_ids[index]);
+    if (error)
+        return error;
+    ++component_count;
+    // Record first: if the install then fails, recovery still knows the
+    // slot existed and tolerates its filters being absent. Installing
+    // first would let a failed record orphan live filters instead.
+    error = record_components();
+    if (!error)
+        error = install_component_slot(index, FALSE);
+    if (error) {
+        // Fail closed: an uncovered component image must not keep running
+        // under a session that claims to cover the whole process tree.
+        --component_count;
+        if (component_app_ids[index]) {
+            FwpmFreeMemory0((void **)&component_app_ids[index]);
+            component_app_ids[index] = NULL;
+        }
+        component_paths[index][0] = 0;
+    }
+    return error;
+}
+// Walk the managed root's descendant tree by parent PID and cover every
+// distinct image that is not the root image itself. Parent-PID linkage
+// can miss a descendant that deliberately detaches, so this complements
+// rather than replaces the system DNS port rules, the TUN requirement
+// and the periodic exit verification.
+static DWORD scan_components(void) {
+#ifndef PH_CLAUDE_TAKEOVER
+    return 0;
+#else
+    if (!current_user || !takeover.root_pid)
+        return 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    PROCESSENTRY32W entries[256];
+    unsigned count = 0;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more && count < 256;
+         more = Process32NextW(snapshot, &entry))
+        entries[count++] = entry;
+    CloseHandle(snapshot);
+    DWORD members[256];
+    unsigned member_count = 0;
+    members[member_count++] = takeover.root_pid;
+    for (BOOL grew = TRUE; grew;) {
+        grew = FALSE;
+        for (unsigned i = 0; i < count; ++i) {
+            DWORD pid = entries[i].th32ProcessID;
+            BOOL member = FALSE, listed = FALSE;
+            for (unsigned j = 0; j < member_count; ++j) {
+                listed = listed || members[j] == pid;
+                member = member || members[j] == entries[i].th32ParentProcessID;
+            }
+            if (!member || listed || member_count >= 256)
+                continue;
+            members[member_count++] = pid;
+            grew = TRUE;
+        }
+    }
+    DWORD error = 0;
+    for (unsigned i = 1; i < member_count && !error; ++i) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                     members[i]);
+        if (!process)
+            // The descendant already exited, or was never ours to open;
+            // a short-lived helper needs no rule once it is gone.
+            continue;
+        wchar_t path[1024];
+        DWORD length = 1024;
+        if (QueryFullProcessImageNameW(process, 0, path, &length) && length) {
+            const wchar_t *image_path = path;
+            if (!wcsncmp(image_path, L"\\\\?\\", 4))
+                image_path += 4;
+            if (_wcsicmp(image_path, images[0]))
+                error = add_component(image_path);
+        }
+        CloseHandle(process);
+    }
+    return error;
+#endif
+}
 static DWORD remove_owned(void) {
     DWORD e = FwpmTransactionBegin0(engine, 0);
     if (e)
@@ -647,6 +843,25 @@ static DWORD remove_owned(void) {
                 }
             }
         }
+    for (unsigned i = 0; !e && i < component_count; ++i) {
+        unsigned slot = image_count + i;
+        for (unsigned r = 0; !e && r < rule_limit(); ++r) {
+            GUID key = key_for(slot, r);
+            FWPM_FILTER0 *f = NULL;
+            e = FwpmFilterGetByKey0(engine, &key, &f);
+            if (e == FWP_E_FILTER_NOT_FOUND) {
+                e = 0;
+                continue;
+            }
+            if (!e) {
+                if (!owned(f, slot, r))
+                    e = ERROR_INVALID_OWNER;
+                FwpmFreeMemory0((void **)&f);
+                if (!e)
+                    e = FwpmFilterDeleteByKey0(engine, &key);
+            }
+        }
+    }
     for (unsigned i = 0; !e && user_identity && i < 8; ++i) {
         GUID key = key_for(MAX_IMAGES, i);
         FWPM_FILTER0 *f = NULL;
@@ -1886,6 +2101,20 @@ static BOOL verify_binding(BOOL require_filter_ids) {
             if (!ok)
                 return FALSE;
         }
+    for (unsigned i = 0; i < component_count; ++i) {
+        unsigned slot = image_count + i;
+        for (unsigned r = 0; r < BASE_RULES; ++r) {
+            GUID key = key_for(slot, r);
+            FWPM_FILTER0 *f = NULL;
+            if (FwpmFilterGetByKey0(engine, &key, &f))
+                return FALSE;
+            BOOL ok = owned(f, slot, r) &&
+                      (!require_filter_ids || f->filterId == filter_ids[slot * MAX_SESSION_RULES + r]);
+            FwpmFreeMemory0((void **)&f);
+            if (!ok)
+                return FALSE;
+        }
+    }
     for (unsigned i = 0; user_identity && i < 8; ++i) {
         GUID key = key_for(MAX_IMAGES, i);
         FWPM_FILTER0 *f = NULL;
@@ -2344,8 +2573,10 @@ int wmain(int argc, wchar_t **argv) {
         DWORD e =
             FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &read_engine);
         unsigned count = 0;
+        if (!e && current_user)
+            e = load_components();
         if (!e)
-            for (unsigned i = 0; i < image_count; ++i)
+            for (unsigned i = 0; i < image_count + component_count; ++i)
                 for (unsigned r = 0; r < rule_limit(); ++r) {
                     GUID key = key_for(i, r);
                     FWPM_FILTER0 *f = NULL;
@@ -2416,7 +2647,12 @@ int wmain(int argc, wchar_t **argv) {
             goto finish;
     }
     if (recover) {
-        for (unsigned i = 0; i < image_count; ++i)
+        if (current_user) {
+            error_code = load_components();
+            if (error_code)
+                goto finish;
+        }
+        for (unsigned i = 0; i < image_count + component_count; ++i)
             for (unsigned r = 0; r < rule_limit(); ++r) {
                 GUID key = key_for(i, r);
                 FWPM_FILTER0 *f = NULL;
@@ -2698,6 +2934,19 @@ int wmain(int argc, wchar_t **argv) {
             }
         }
         ULONGLONG now = GetTickCount64();
+        if (current_user && now >= component_scan_due) {
+            // Cover newly observed descendant images before their next
+            // network attempt can be assumed safe. A component that
+            // cannot be covered ends the session instead of running
+            // outside the WFP rule set.
+            DWORD coverage = scan_components();
+            if (coverage) {
+                error_code = coverage;
+                reason = "component_coverage_failed";
+                break;
+            }
+            component_scan_due = now + 2000;
+        }
         if (now >= next_verify) {
             if (user_identity && !lab && !desktop_client &&
                 !SessionAccountBrowserPolicyValid(&account, proxy_port)) {
@@ -2744,6 +2993,8 @@ finish:
     if (current_user && takeover.launcher) {
         if (running && installed && !emergency) {
             DWORD e = install(TRUE);
+            for (unsigned i = 0; !e && i < component_count; ++i)
+                e = install_component_slot(i, TRUE);
             if (e && !error_code)
                 error_code = e;
             status("blocking", reason);
@@ -2920,6 +3171,9 @@ release:
     for (unsigned i = 0; i < image_count; ++i)
         if (app_ids[i] && !current_user)
             FwpmFreeMemory0((void **)&app_ids[i]);
+    for (unsigned i = 0; i < component_count; ++i)
+        if (component_app_ids[i])
+            FwpmFreeMemory0((void **)&component_app_ids[i]);
     if (engine)
         FwpmEngineClose0(engine);
     if (proxy_record)
