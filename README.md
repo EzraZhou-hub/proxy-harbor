@@ -2,7 +2,7 @@
 
 Proxy Harbor 是面向官方 Claude Desktop 的 Windows x64 会话保护工具。它复用已有的 v2rayN，在启动前核对指定代理的公网 IPv4，运行中通过 Windows Filtering Platform（WFP）限制 Claude 主程序的联网路径并持续核验出口。
 
-**当前版本 1.2.6** · [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) · [开发与构建](app/proxy-harbor/README.md) · [文档索引](docs/README.md) · [MIT 许可证](LICENSE)
+**当前版本 1.4.0** · [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) · [开发与构建](app/proxy-harbor/README.md) · [文档索引](docs/README.md) · [MIT 许可证](LICENSE)
 
 ## 安装条件
 
@@ -13,13 +13,13 @@ Proxy Harbor 是面向官方 Claude Desktop 的 Windows x64 会话保护工具�
 
 ## 安装、升级与卸载
 
-在 [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) 查看已发布的资产。1.2.6 的 Windows x64 安装包名为 `Proxy-Harbor-1.2.6-win-x64-setup.exe`。从源码打包时，安装包与同名 `.sha256` 生成在 `app/proxy-harbor/bin/release-1.2.6/`。
+在 [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) 查看已发布的资产。1.4.0 的 Windows x64 安装包名为 `Proxy-Harbor-1.4.0-win-x64-setup.exe`。从源码打包时，安装包与同名 `.sha256` 生成在 `app/proxy-harbor/bin/release-1.4.0/`。
 
 安装包未签名。下载安装包和校验文件后，可以用 PowerShell 对比两条命令输出的 SHA-256。
 
 ```powershell
-Get-FileHash .\Proxy-Harbor-1.2.6-win-x64-setup.exe -Algorithm SHA256
-Get-Content .\Proxy-Harbor-1.2.6-win-x64-setup.exe.sha256
+Get-FileHash .\Proxy-Harbor-1.4.0-win-x64-setup.exe -Algorithm SHA256
+Get-Content .\Proxy-Harbor-1.4.0-win-x64-setup.exe.sha256
 ```
 
 运行安装包后，从开始菜单打开 Proxy Harbor。默认安装路径为 `C:\Program Files\Proxy Harbor`。
@@ -43,8 +43,9 @@ Get-Content .\Proxy-Harbor-1.2.6-win-x64-setup.exe.sha256
 | --- | --- |
 | Claude 主程序 | WFP 阻断非回环 IPv4 TCP 直连、IPv4 UDP 和非回环 IPv6 出站。公网连接经指定的本机代理入口。 |
 | 本机预览和进程间通信 | 出站规则为 `127.0.0.1`、`::1` 和 `::ffff:127.0.0.1` 保留回环例外。紧急阻断规则覆盖回环。 |
-| Claude Code 子进程 | 子进程联网由 v2rayN 全局模式和 TUN 承载。守护程序优先通过 Windows Job 管理受管进程树。逐镜像的 WFP 规则覆盖 Claude 主程序。 |
-| 系统 DNS | 会话期间临时限制 Windows DNS 服务的出站和传统 DNS 端口。其他应用的域名解析可能受影响，正常结束或恢复会话时会清理临时规则。 |
+| Claude Code 子进程 | 守护程序优先通过 Windows Job 管理受管进程树。未发布版本起，守护每 2 秒扫描受管后代，为每个新出现的子进程镜像动态安装与主程序相同的逐镜像 WFP 规则（镜像 + 会话用户 SID），覆盖失败即结束会话；子进程被发现前仍由 v2rayN 全局模式和 TUN 承载。详见 [子进程保护审计](docs/ip-dns-child-protection-audit.md)（云端代码级验证，本机实测待确认）。 |
+| IPv6 | 受管会话只允许 IPv4：主程序与已覆盖的子进程镜像的非回环 IPv6 出站与入站均被 WFP 阻断，回环 `::1`/`::ffff:127.0.0.1` 例外仅限本机预览与进程间通信，紧急阻断覆盖回环。Teredo 端口（UDP 3544）在会话期间一并阻断。 |
+| 系统 DNS | 会话期间临时限制 Windows DNS 服务的出站，并全机阻断 53、853、5353（mDNS）、5355（LLMNR）、137（NetBIOS）与 3544 端口的双栈出站。其他应用的域名解析可能受影响，正常结束或恢复会话时会清理临时规则。子进程经 443 的直连 DoH 同样属于非回环直连，会被会话规则阻断，只能经本机代理转发。 |
 
 启动前必须通过一次完整核验，实测 IPv4 要与保存值一致。运行中约每 10 秒核验一次，每轮最多尝试两个 HTTPS 站点。首轮失败后约 1 秒补测；连续两轮失败或距上次成功核验达到 30 秒，以先发生的为准断开。测到的出口与固定值不符时立即触发阻断。
 
