@@ -28,6 +28,7 @@ static CLAUDE_TAKEOVER takeover;
 
 #define MAX_IMAGES 64
 #define BASE_RULES 6
+#define MAX_SESSION_RULES 10
 #define MAX_CONDITIONS 4
 #define DEFAULT_PROXY_PORT 10808
 // A probe opens a brand-new tunnel through the local proxy, so it measures the
@@ -58,14 +59,14 @@ static DWORD expected_proxy_pid;
 static ULONGLONG expected_proxy_created;
 static DWORD parent_pid, child_pid, error_code;
 static ULONGLONG parent_created;
-static HANDLE engine, parent, job, lock_file, proxy_process, tun_process;
+static HANDLE engine, parent, job, lock_file, proxy_process, tun_process, proxy_job;
 static FWP_BYTE_BLOB *app_ids[MAX_IMAGES];
-static UINT64 filter_ids[MAX_IMAGES * 8];
+static UINT64 filter_ids[MAX_IMAGES * MAX_SESSION_RULES];
 static unsigned installed;
 static NET_LUID tun_luid;
 static NET_IFINDEX tun_index;
 static BOOL lab, events_saved, emergency;
-static BOOL user_identity, desktop_client, current_user, require_tun, system_dns_enabled;
+static BOOL user_identity, desktop_client, current_user, require_tun, system_dns_enabled, isolated;
 static SYSTEM_DNS_GUARD dns_guard;
 static HANDLE dns_watch;
 static SESSION_ACCOUNT account;
@@ -267,7 +268,8 @@ static BOOL read_request(const wchar_t *folder, BOOL require_image) {
     }
     if (ok) {
         wchar_t *end = NULL;
-        system_dns_enabled = !wcscmp(lines[0], L"PH4") || !wcscmp(lines[0], L"PH5");
+        isolated = !wcscmp(lines[0], L"PH6");
+        system_dns_enabled = isolated || !wcscmp(lines[0], L"PH4") || !wcscmp(lines[0], L"PH5");
         require_tun = !wcscmp(lines[0], L"PH3") || !wcscmp(lines[0], L"PH4");
         BOOL pinned = system_dns_enabled || require_tun || !wcscmp(lines[0], L"PH2");
         const wchar_t *leaf = wcsrchr(directory, L'\\');
@@ -333,9 +335,12 @@ static BOOL read_request(const wchar_t *folder, BOOL require_image) {
         ok = ok && ClaudeMSIXInstalledImage(images[0], claude_package);
 #ifdef PH_CLAUDE_MSIX_DESKTOP
     if (desktop_client)
-        ok = ok && claude_msix && !wcscmp(lines[0], L"PH4");
+        ok = ok && claude_msix && (isolated ? !current_user :
+                                   !require_image && !wcscmp(lines[0], L"PH4"));
 #endif
 #endif
+    if (isolated && wcscmp(mode, L"client-user"))
+        ok = FALSE;
     user_identity = desktop_client || !wcscmp(mode, L"chrome-user") ||
                     !wcscmp(mode, L"edge-user") ||
                     !wcscmp(mode, L"fixture-user");
@@ -368,6 +373,9 @@ static GUID key_for(unsigned image, unsigned rule) {
     GUID key = session_id;
     key.Data1 ^= 0x50480000u + image * 16u + rule;
     return key;
+}
+static unsigned rule_limit(void) {
+    return isolated ? MAX_SESSION_RULES : 8;
 }
 static BOOL equal_condition(const FWPM_FILTER_CONDITION0 *a,
                             const FWPM_FILTER_CONDITION0 *b) {
@@ -404,9 +412,9 @@ static void make_filter(unsigned image, unsigned rule, FWPM_FILTER0 *filter,
     filter->layerKey = (rule == 3 || rule == 5 || rule == 7)
                            ? FWPM_LAYER_ALE_AUTH_CONNECT_V6
                            : FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-    if (rule == 4)
+    if (rule == 4 || rule == 8)
         filter->layerKey = FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4;
-    if (rule == 5)
+    if (rule == 5 || rule == 9)
         filter->layerKey = FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
     filter->displayData.name = (wchar_t *)owner;
     filter->flags = FWPM_FILTER_FLAG_PERSISTENT;
@@ -450,13 +458,15 @@ static void make_filter(unsigned image, unsigned rule, FWPM_FILTER0 *filter,
         // Loopback targets are local preview servers or MCP bridges. They
         // never leave the host, so requiring the proxy port here only broke
         // the client's own local preview.
-        conditions[count].matchType = FWP_MATCH_NOT_EQUAL;
-        conditions[count].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-        conditions[count].conditionValue.type = FWP_UINT32;
-        conditions[count].conditionValue.uint32 = 0x7f000001;
-        ++count;
+        if (!isolated) {
+            conditions[count].matchType = FWP_MATCH_NOT_EQUAL;
+            conditions[count].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+            conditions[count].conditionValue.type = FWP_UINT32;
+            conditions[count].conditionValue.uint32 = 0x7f000001;
+            ++count;
+        }
     }
-    if (rule == 3) {
+    if (rule == 3 && !isolated) {
         // localhost may resolve to ::1 first; block every other IPv6 target.
         conditions[count].matchType = FWP_MATCH_NOT_EQUAL;
         conditions[count].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
@@ -586,13 +596,14 @@ static DWORD install(BOOL block_all) {
         layer.weight = 0xfff0;
         e = FwpmSubLayerAdd0(engine, &layer, NULL);
     }
-    unsigned start = block_all ? 6 : 0, end = block_all ? 8 : 6;
+    unsigned start = block_all ? BASE_RULES : 0;
+    unsigned end = block_all ? rule_limit() : BASE_RULES;
     for (unsigned i = 0; !e && i < image_count; ++i)
         for (unsigned r = start; !e && r < end; ++r) {
             FWPM_FILTER0 f;
             FWPM_FILTER_CONDITION0 c[MAX_CONDITIONS];
             make_filter(i, r, &f, c);
-            e = FwpmFilterAdd0(engine, &f, NULL, &filter_ids[i * 8 + r]);
+            e = FwpmFilterAdd0(engine, &f, NULL, &filter_ids[i * MAX_SESSION_RULES + r]);
         }
     for (unsigned i = 0; !e && user_identity && !block_all && i < 8; ++i) {
         FWPM_FILTER0 f;
@@ -618,7 +629,7 @@ static DWORD remove_owned(void) {
         return e;
     unsigned count = 0;
     for (unsigned i = 0; !e && i < image_count; ++i)
-        for (unsigned r = 0; !e && r < 8; ++r) {
+        for (unsigned r = 0; !e && r < rule_limit(); ++r) {
             GUID key = key_for(i, r);
             FWPM_FILTER0 *f = NULL;
             e = FwpmFilterGetByKey0(engine, &key, &f);
@@ -1329,7 +1340,7 @@ static int blocked_event(void) {
             for (unsigned image = 0; image < image_count && !matched; ++image)
                 for (unsigned rule = 0; rule < BASE_RULES; ++rule)
                     if (event->classifyDrop->filterId ==
-                        filter_ids[image * 8 + rule]) {
+                        filter_ids[image * MAX_SESSION_RULES + rule]) {
                         SYSTEMTIME utc;
                         if (FileTimeToSystemTime(&event->header.timeStamp,
                                                  &utc))
@@ -1762,7 +1773,7 @@ static DWORD launch(void) {
         if (!error && claude_msix)
             error = await_claude(process.hProcess);
 #endif
-        if (error) {
+        if (error && !isolated) {
             TerminateProcess(process.hProcess, 1);
             WaitForSingleObject(process.hProcess, 3000);
         }
@@ -1838,6 +1849,30 @@ static BOOL parent_valid(void) {
     swprintf_s(expected, 1024, L"%ls\\proxy-harbor.exe", own);
     return same_image(parent, expected);
 }
+static DWORD contain_proxy(void) {
+    wchar_t image[1024];
+    DWORD length = ARRAYSIZE(image);
+    if (expected_proxy_pid == parent_pid ||
+        !QueryFullProcessImageNameW(parent, 0, image, &length) ||
+        !same_image(proxy_process, image))
+        return ERROR_INVALID_OWNER;
+    proxy_job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!proxy_job || !SetInformationJobObject(proxy_job, JobObjectExtendedLimitInformation,
+                                                &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(proxy_job, proxy_process))
+        return GetLastError();
+    return 0;
+}
+
+static DWORD stop_proxy(void) {
+    if (!proxy_job)
+        return 0;
+    CloseHandle(proxy_job);
+    proxy_job = NULL;
+    return WaitForSingleObject(proxy_process, 5000) == WAIT_OBJECT_0 ? 0 : ERROR_BUSY;
+}
 static BOOL verify_binding(BOOL require_filter_ids) {
     for (unsigned i = 0; i < image_count; ++i)
         for (unsigned r = 0; r < BASE_RULES; ++r) {
@@ -1845,7 +1880,8 @@ static BOOL verify_binding(BOOL require_filter_ids) {
             FWPM_FILTER0 *f = NULL;
             if (FwpmFilterGetByKey0(engine, &key, &f))
                 return FALSE;
-            BOOL ok = owned(f, i, r) && (!require_filter_ids || f->filterId == filter_ids[i * 8 + r]);
+            BOOL ok = owned(f, i, r) &&
+                      (!require_filter_ids || f->filterId == filter_ids[i * MAX_SESSION_RULES + r]);
             FwpmFreeMemory0((void **)&f);
             if (!ok)
                 return FALSE;
@@ -1877,7 +1913,7 @@ static DWORD recover_claude_registration(void) {
     if (!verify_binding(FALSE))
         return ERROR_INVALID_OWNER;
     unsigned emergency_rules = 0;
-    for (unsigned r = 6; r < 8; ++r) {
+    for (unsigned r = BASE_RULES; r < rule_limit(); ++r) {
         GUID key = key_for(0, r);
         FWPM_FILTER0 *filter = NULL;
         error = FwpmFilterGetByKey0(engine, &key, &filter);
@@ -1895,7 +1931,7 @@ static DWORD recover_claude_registration(void) {
         error = install(TRUE);
         if (error)
             return error;
-    } else if (emergency_rules != 2) {
+    } else if (emergency_rules != rule_limit() - BASE_RULES) {
         return ERROR_INVALID_STATE;
     }
     if (!write_file(L"claude-recovery.json", "{\"outboundBlockedBeforeReLogon\":true}\n"))
@@ -2310,7 +2346,7 @@ int wmain(int argc, wchar_t **argv) {
         unsigned count = 0;
         if (!e)
             for (unsigned i = 0; i < image_count; ++i)
-                for (unsigned r = 0; r < 8; ++r) {
+                for (unsigned r = 0; r < rule_limit(); ++r) {
                     GUID key = key_for(i, r);
                     FWPM_FILTER0 *f = NULL;
                     DWORD found = FwpmFilterGetByKey0(read_engine, &key, &f);
@@ -2345,7 +2381,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     BOOL recover = !wcscmp(argv[1], L"recover");
     const char *reason = "preflight_failed";
-    BOOL running = FALSE, clean = FALSE;
+    BOOL running = FALSE, clean = FALSE, isolation_shutdown_failed = FALSE;
     if (!acquire_lock(recover))
         return 4;
     HANDLE mutex =
@@ -2381,7 +2417,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (recover) {
         for (unsigned i = 0; i < image_count; ++i)
-            for (unsigned r = 0; r < 8; ++r) {
+            for (unsigned r = 0; r < rule_limit(); ++r) {
                 GUID key = key_for(i, r);
                 FWPM_FILTER0 *f = NULL;
                 DWORD found = FwpmFilterGetByKey0(engine, &key, &f);
@@ -2439,6 +2475,21 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (recover) {
         reason = "recovered";
+        if (isolated) {
+            HANDLE worker = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                        FALSE, expected_proxy_pid);
+            ULONGLONG born = worker ? creation(worker) : 0;
+            if ((!worker && GetLastError() != ERROR_INVALID_PARAMETER) ||
+                (worker && (!born || (born == expected_proxy_created &&
+                 WaitForSingleObject(worker, 0) != WAIT_OBJECT_0)))) {
+                error_code = ERROR_BUSY;
+                reason = "proxy_shutdown_pending";
+            }
+            if (worker)
+                CloseHandle(worker);
+            if (error_code)
+                goto finish;
+        }
         error_code = load_events_previous();
 #ifdef PH_CLAUDE_MSIX
         if (!error_code && claude_msix && account.created) {
@@ -2469,7 +2520,8 @@ int wmain(int argc, wchar_t **argv) {
         goto finish;
     }
     DWORD proxy_pid = listener_pid();
-    proxy_process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+    proxy_process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION |
+                                    (isolated ? PROCESS_SET_QUOTA | PROCESS_TERMINATE : 0),
                                 FALSE, proxy_pid);
     if (!proxy_process) {
         error_code = GetLastError();
@@ -2482,6 +2534,13 @@ int wmain(int argc, wchar_t **argv) {
         error_code = ERROR_INVALID_OWNER;
         reason = "proxy_owner_changed";
         goto finish;
+    }
+    if (isolated) {
+        error_code = contain_proxy();
+        if (error_code) {
+            reason = "proxy_containment_failed";
+            goto finish;
+        }
     }
     if (user_identity) {
         error_code = proxy_identity(FALSE);
@@ -2510,6 +2569,11 @@ int wmain(int argc, wchar_t **argv) {
     error_code = install(FALSE);
     if (error_code)
         goto finish;
+    if (isolated && !verify_filters()) {
+        error_code = ERROR_INVALID_STATE;
+        reason = "policy_changed";
+        goto finish;
+    }
     if (system_dns_enabled) {
         error_code = SystemDNSInstall(&dns_guard);
         if (!error_code)
@@ -2655,6 +2719,17 @@ int wmain(int argc, wchar_t **argv) {
 finish:
     if (stop_checks)
         SetEvent(stop_checks);
+    if (isolated && !recover) {
+        DWORD block = installed ? install(TRUE) : 0;
+        DWORD closed = stop_proxy();
+        if (installed)
+            status("blocking", reason);
+        if (block || closed) {
+            error_code = block ? block : closed;
+            reason = block ? "blocking_not_confirmed" : "proxy_shutdown_pending";
+            isolation_shutdown_failed = TRUE;
+        }
+    }
 #ifdef PH_CLAUDE_TAKEOVER
     if (current_user && !running && !recover && error_code) {
         char report[224];
@@ -2677,7 +2752,7 @@ finish:
     }
 #endif
     if (job && active_processes()) {
-        if (engine && installed && !emergency) {
+        if (!isolated && engine && installed && !emergency) {
             DWORD e = install(TRUE);
             if (e && !error_code)
                 error_code = e;
@@ -2693,7 +2768,7 @@ finish:
         }
     }
     if (user_identity && !recover && account.created && job) {
-        if (installed && !emergency && SessionAccountAlive(&account)) {
+        if (!isolated && installed && !emergency && SessionAccountAlive(&account)) {
             DWORD e = install(TRUE);
             if (e) {
                 error_code = e;
@@ -2737,6 +2812,10 @@ finish:
             status("cleanup_required", "identity_cleanup_pending");
             goto release;
         }
+    }
+    if (isolation_shutdown_failed) {
+        status("cleanup_required", reason);
+        goto release;
     }
     if (system_dns_enabled && !recover && dns_guard.count) {
 #ifdef PH_CLAUDE_TAKEOVER

@@ -162,7 +162,7 @@ func (r *Runtime) statusLocked() domain.ManagedSession {
 		}
 	}
 	s.Available = helperApproved(r.helper)
-	s.TakeoverAvailable = s.Available && takeoverAdmitted()
+	s.TakeoverAvailable = false
 	s.Detail = reasonText[s.Reason]
 	if s.State == "monitoring" && s.ExitState == "retrying" {
 		s.Detail = "本轮出口核验失败，正在复核固定代理出口。"
@@ -254,6 +254,14 @@ func CollectImages(appID, executable string) ([]string, error) {
 	return result, nil
 }
 func (r *Runtime) Start(id, executable string, endpoint ProxyEndpoint) (domain.ManagedSession, error) {
+	return r.start(id, executable, endpoint, nil)
+}
+
+func (r *Runtime) StartClaude(expectedIP string, gateway domain.ProxyProfile) (domain.ManagedSession, error) {
+	return r.start("claude", "", ProxyEndpoint{IPv4: expectedIP}, &gateway)
+}
+
+func (r *Runtime) start(id, executable string, endpoint ProxyEndpoint, gateway *domain.ProxyProfile) (domain.ManagedSession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.selectSession()
@@ -266,8 +274,14 @@ func (r *Runtime) Start(id, executable string, endpoint ProxyEndpoint) (domain.M
 			return s, errors.New("Claude 客户端保护尚待验收")
 		}
 		mode = "client-user"
-		if s.TakeoverAvailable {
-			mode = "claude-restart"
+		if gateway == nil {
+			return s, errors.New("隔离会话需要配置专用 HTTPS 网关")
+		}
+		if err := domain.ValidateSessionGateway(*gateway); err != nil {
+			return s, err
+		}
+		if err := domain.ValidateExpectedProxyIPv4(endpoint.IPv4); err != nil {
+			return s, err
 		}
 	default:
 		return s, errors.New("当前应用尚未接入固定出口守护")
@@ -275,7 +289,7 @@ func (r *Runtime) Start(id, executable string, endpoint ProxyEndpoint) (domain.M
 	if !s.Available {
 		return s, errors.New(s.Detail)
 	}
-	if !endpoint.valid() {
+	if gateway == nil && !endpoint.valid() {
 		return s, errors.New("需要独立确认的代理出口 IPv4 和当前代理进程身份")
 	}
 	if s.State == "monitoring" || s.State == "preparing" || s.State == "blocking" || s.State == "cleanup_required" {
@@ -329,7 +343,23 @@ func (r *Runtime) Start(id, executable string, endpoint ProxyEndpoint) (domain.M
 	if err != nil {
 		return s, err
 	}
-	request := fmt.Sprintf("PH4\n%s\n%d\n%d\n%d\n%s\n1\n%s %d %d\n%s\n", name, os.Getpid(), created, endpoint.Port, mode, endpoint.IPv4, endpoint.PID, endpoint.Created, images[0])
+	protocol := "PH4"
+	var worker *os.Process
+	var workerDone <-chan struct{}
+	proxyHandedOff := false
+	if gateway != nil {
+		protocol = "PH6"
+		endpoint, worker, workerDone, err = startIsolatedProxy(endpoint.IPv4, *gateway)
+		if err != nil {
+			return s, err
+		}
+		defer func() {
+			if !proxyHandedOff {
+				worker.Kill()
+			}
+		}()
+	}
+	request := fmt.Sprintf("%s\n%s\n%d\n%d\n%d\n%s\n1\n%s %d %d\n%s\n", protocol, name, os.Getpid(), created, endpoint.Port, mode, endpoint.IPv4, endpoint.PID, endpoint.Created, images[0])
 	if err = os.WriteFile(filepath.Join(stage, "request.txt"), []byte(request), 0600); err != nil {
 		return s, err
 	}
@@ -347,31 +377,17 @@ func (r *Runtime) Start(id, executable string, endpoint ProxyEndpoint) (domain.M
 		return s, err
 	}
 	r.current, r.appID, r.components = folder, id, len(images)
-	var worker *os.Process
-	failureReason := "authorization_cancelled"
-	if mode == "claude-restart" {
-		var binary *os.File
-		binary, err = verifiedHelper(r.helper)
-		if err == nil {
-			worker, err = startTakeoverWorker(r.helper, folder)
-			binary.Close()
-		}
-		if err != nil {
-			failureReason = "takeover_launch_failed"
-		}
-	}
-	if err == nil {
-		err = r.invoke("start", folder)
-	}
+	err = r.invoke("start", folder)
 	if err != nil {
-		if worker != nil {
-			worker.Kill()
-		}
 		initial.State = "failed"
-		initial.Reason = failureReason
+		initial.Reason = "authorization_cancelled"
 		failed, _ := json.Marshal(initial)
 		writeErr := os.WriteFile(filepath.Join(folder, "status.json"), failed, 0600)
 		return r.statusLocked(), errors.Join(err, writeErr)
+	}
+	if worker != nil {
+		proxyHandedOff = true
+		go watchIsolatedProxy(folder, worker, workerDone)
 	}
 	return r.statusLocked(), nil
 }
@@ -415,6 +431,8 @@ var reasonText = map[string]string{
 	"proxy_only":                         "正在监控本次会话使用的 v2rayN 本机 HTTP 入口和固定出口。",
 	"bypass_blocked":                     "WFP 记录到本次应用的受限连接并已阻断。请查看会话状态和阻断记录。",
 	"proxy_unavailable":                  "代理入口失效，已结束本次应用。",
+	"proxy_containment_failed":           "无法确认专用代理的进程监管，会话已停止。",
+	"proxy_shutdown_pending":             "无法确认专用代理已关闭，已保留本次阻断规则。",
 	"tun_not_ready":                      "没有确认 TUN 默认路由，请先开启 v2rayN TUN＋全局。",
 	"tun_route_changed":                  "TUN 路由改变，已结束本次应用。",
 	"tun_process_exited":                 "TUN 内核退出，已结束本次应用。",

@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"proxyharbor/internal/core"
 	"proxyharbor/internal/desktop"
+	"proxyharbor/internal/domain"
 	"proxyharbor/internal/engine"
+	"proxyharbor/internal/session"
 	"proxyharbor/internal/store"
+	"strconv"
 )
 
 //go:embed all:frontend/dist
@@ -20,6 +23,18 @@ var assets embed.FS
 const trayArgument = "--tray"
 
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == session.ProxyWorkerArgument {
+		port, err := strconv.Atoi(os.Args[3])
+		if err == nil {
+			err = engine.ServeSessionProxy(os.Stdin, os.Stdout, domain.ProxyProfile{
+				Name: "Session gateway", Protocol: "https", Host: os.Args[2], Port: port,
+			})
+		}
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	dataDir := os.Getenv("PROXY_HARBOR_DATA_DIR")
 	if dataDir == "" {
 		userDir, err := os.UserConfigDir()

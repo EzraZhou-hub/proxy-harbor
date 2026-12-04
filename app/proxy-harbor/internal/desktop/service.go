@@ -49,11 +49,12 @@ func (s *DesktopService) StartManagedApplication(id string) (domain.ManagedSessi
 	}
 	for _, app := range snapshot.Config.Applications {
 		if app.ID == id {
-			endpoint, err := s.managed.V2rayNEndpoint(snapshot.Config.ExpectedProxyIPv4, snapshot.Config.V2rayNHTTPPort)
-			if err != nil {
-				return status, err
+			for _, profile := range snapshot.Config.Profiles {
+				if profile.ID == snapshot.Config.SelectedProfileID {
+					return s.managed.StartClaude(snapshot.Config.ExpectedProxyIPv4, profile)
+				}
 			}
-			return s.managed.Start(id, app.Executable, endpoint)
+			return status, fmt.Errorf("请先选定一个使用公网 IPv4 的 HTTPS 网关")
 		}
 	}
 	return s.managed.Status(), fmt.Errorf("目标应用未登记")

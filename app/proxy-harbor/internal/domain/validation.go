@@ -40,6 +40,13 @@ func ValidateExpectedProxyIPv4(value string) error {
 	return nil
 }
 
+func ValidateSessionGateway(profile ProxyProfile) error {
+	if profile.Protocol != "https" || ValidateExpectedProxyIPv4(profile.Host) != nil {
+		return errors.New("请为隔离会话选择使用公网 IPv4 地址的 HTTPS 网关")
+	}
+	return ValidateProfile(profile)
+}
+
 func ValidateProfile(p ProxyProfile) error {
 	if strings.TrimSpace(p.Name) == "" || len([]rune(p.Name)) > 80 {
 		return errors.New("请输入 1–80 个字符的配置名称")

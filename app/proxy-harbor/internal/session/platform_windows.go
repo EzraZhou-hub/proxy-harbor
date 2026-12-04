@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"golang.org/x/sys/windows"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -55,30 +53,15 @@ func processCreation(handle windows.Handle) (uint64, error) {
 	return uint64(c.HighDateTime)<<32 | uint64(c.LowDateTime), err
 }
 
-func startTakeoverWorker(helper, folder string) (*os.Process, error) {
-	cmd := exec.Command(helper, "claude-takeover-worker", folder)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	go cmd.Wait()
-	pid := uint32(cmd.Process.Pid)
+func isolatedProxyCreation(pid uint32) (uint64, error) {
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err == nil {
-		var created uint64
-		created, err = processCreation(handle)
-		windows.CloseHandle(handle)
-		if err == nil {
-			record := []byte(fmt.Sprintf("%d %d\n", pid, created))
-			err = os.WriteFile(filepath.Join(folder, "takeover-worker.txt"), record, 0600)
-		}
-	}
 	if err != nil {
-		cmd.Process.Kill()
-		return nil, err
+		return 0, err
 	}
-	return cmd.Process, nil
+	defer windows.CloseHandle(handle)
+	return processCreation(handle)
 }
+
 func processAlive(pid uint32) bool {
 	if pid == 0 {
 		return true

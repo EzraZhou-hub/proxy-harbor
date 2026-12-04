@@ -2,15 +2,15 @@
   "schemaVersion": 1,
   "accepted": false,
   "claudeDesktop": true,
-  "claudeTakeover": true,
+  "claudeTakeover": false,
   "quarantined": false,
-  "scope": "Windows x64 1.1.3 official Claude Desktop MSIX takeover under the current Windows user. Since 1.1.3 the worker no longer attaches a debugger to the process tree: Claude is created suspended, assigned to a kill-on-close job, verified, then resumed, so Code-mode commands run natively. Descendants inherit the user's TUN/global proxy path while the client image alone stays bound to the explicit proxy by WFP. If the job cannot be created or nested, the worker falls back to terminating the root and its linked descendants and records the fallback in takeover-containment.json. Exit probing, TUN checks and WFP rules are unchanged. The fixed-exit check and same-user admission were validated on 1.1.2; the job supervision itself is compiled, unit-tested and covered by a standalone job containment check, and awaits the user's own signed-in run. Since 1.2.1 the client image may also reach IPv4 and IPv6 loopback so local preview servers and MCP bridges keep working; loopback never leaves the host, and every non-loopback target still has to use the explicit proxy port. Since 1.2.2 a single timed-out exit probe is recorded and retried, two consecutive failures still stop the session, an exit-address mismatch still stops it immediately, and the probe falls back to a second endpoint. Broader historical P0 acceptance is pending. In 1.2.3 the same startup gate and mismatch policy apply. The two HTTPS attempts have wall-clock limits, retry sooner, and cannot recover a verification that reached the 30-second deadline. The WFP rules and application scope are unchanged. In 1.2.4 the v2rayN loopback HTTP port is selected per session. Listener identity, fixed-exit verification, port rules and the suspended launch use the same verified port. In 1.2.6 an unreachable exit stops the session only after three consecutive failed rounds; each site has five seconds, the retry waits four seconds, and a single stall is recorded instead of ending a working session. A different exit address still stops it on the first round, the launch gate still requires one matching round, and the WFP rules are unchanged.",
-  "evidenceBundle": "20261119-100132-e97dab",
-  "guardianSha256": "b99cba43af75dc12690b8c5c41e5bc7c2634ea778917758ea4fdaf46b62aa850",
+  "scope": "Windows x64 PH6 isolated Windows user, session-owned HTTPS proxy worker, and SID-scoped WFP rules. Legacy records remain recoverable. This candidate has no Claude runtime acceptance.",
+  "evidenceBundle": "",
+  "guardianSha256": "8a4917c403b1615dab6d2103152401fdceb9296a7099f51687931fe8db507b1a",
   "sourceHashes": [
     {
       "path": "native/session/guardian.c",
-      "sha256": "77481b42581875c85101425861038ebbfc7baf1628746da3357845098bfb906a"
+      "sha256": "504c3b8ccbf2ac39b7cffdfcd0f40e10bd4d16fa55066c5bec0a5a7c49e88e63"
     },
     {
       "path": "native/session/account.c",
@@ -61,6 +61,6 @@
       "sha256": "c496f7ec7775b3f06647f61be484a096bafe1796c15f2558df26e25f3d8dfe11"
     }
   ],
-  "verification": "compiled_port_request_filter_and_configuration_regressions; exit_policy_and_tolerance_regressions",
-  "releaseEvidence": "docs/current-requirements.md"
+  "verification": "compile_only_for_claude; offline_session_policy_and_transport_checks_recapped_in_release_evidence",
+  "releaseEvidence": "docs/isolated-session-prototype.md"
 }
