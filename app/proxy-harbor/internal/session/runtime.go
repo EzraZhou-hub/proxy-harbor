@@ -162,7 +162,7 @@ func (r *Runtime) statusLocked() domain.ManagedSession {
 		}
 	}
 	s.Available = helperApproved(r.helper)
-	s.TakeoverAvailable = false
+	s.TakeoverAvailable = s.Available && takeoverAdmitted()
 	s.Detail = reasonText[s.Reason]
 	if s.State == "monitoring" && s.ExitState == "retrying" {
 		s.Detail = "本轮出口核验失败，正在复核固定代理出口。"
@@ -261,24 +261,37 @@ func (r *Runtime) StartClaude(expectedIP string, gateway domain.ProxyProfile) (d
 	return r.start("claude", "", ProxyEndpoint{IPv4: expectedIP}, &gateway)
 }
 
+func (r *Runtime) StartClaudeV2rayN(expectedIP string, port int) (domain.ManagedSession, error) {
+	endpoint, err := r.V2rayNEndpoint(expectedIP, port)
+	if err != nil {
+		return r.Status(), err
+	}
+	return r.start("claude", "", endpoint, nil)
+}
+
 func (r *Runtime) start(id, executable string, endpoint ProxyEndpoint, gateway *domain.ProxyProfile) (domain.ManagedSession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.selectSession()
 	s := r.statusLocked()
 	mode := "chrome-user"
+	protocol := "PH4"
 	switch id {
 	case "chrome":
 	case "claude":
 		if !DesktopAdmitted() {
 			return s, errors.New("Claude 客户端保护尚待验收")
 		}
-		mode = "client-user"
 		if gateway == nil {
-			return s, errors.New("隔离会话需要配置专用 HTTPS 网关")
-		}
-		if err := domain.ValidateSessionGateway(*gateway); err != nil {
-			return s, err
+			if !takeoverAdmitted() {
+				return s, errors.New("当前守护程序未开放 Windows 账户接管")
+			}
+			mode, protocol = "claude-restart", "PH8"
+		} else {
+			if err := domain.ValidateSessionGateway(*gateway); err != nil {
+				return s, err
+			}
+			mode, protocol = "client-user", "PH6"
 		}
 		if err := domain.ValidateExpectedProxyIPv4(endpoint.IPv4); err != nil {
 			return s, err
@@ -343,12 +356,10 @@ func (r *Runtime) start(id, executable string, endpoint ProxyEndpoint, gateway *
 	if err != nil {
 		return s, err
 	}
-	protocol := "PH4"
 	var worker *os.Process
 	var workerDone <-chan struct{}
 	proxyHandedOff := false
 	if gateway != nil {
-		protocol = "PH6"
 		endpoint, worker, workerDone, err = startIsolatedProxy(endpoint.IPv4, *gateway)
 		if err != nil {
 			return s, err
@@ -377,10 +388,28 @@ func (r *Runtime) start(id, executable string, endpoint ProxyEndpoint, gateway *
 		return s, err
 	}
 	r.current, r.appID, r.components = folder, id, len(images)
-	err = r.invoke("start", folder)
+	var takeoverWorker *os.Process
+	failureReason := "authorization_cancelled"
+	if mode == "claude-restart" {
+		var helper *os.File
+		helper, err = verifiedHelper(r.helper)
+		if err == nil {
+			takeoverWorker, err = startTakeoverWorker(r.helper, folder)
+			helper.Close()
+		}
+		if err != nil {
+			failureReason = "takeover_launch_failed"
+		}
+	}
+	if err == nil {
+		err = r.invoke("start", folder)
+	}
 	if err != nil {
+		if takeoverWorker != nil {
+			takeoverWorker.Kill()
+		}
 		initial.State = "failed"
-		initial.Reason = "authorization_cancelled"
+		initial.Reason = failureReason
 		failed, _ := json.Marshal(initial)
 		writeErr := os.WriteFile(filepath.Join(folder, "status.json"), failed, 0600)
 		return r.statusLocked(), errors.Join(err, writeErr)
@@ -428,7 +457,7 @@ var reasonText = map[string]string{
 	"authorization_cancelled":            "管理员授权取消或守护程序未能启动，目标应用未启动。",
 	"ready":                              "启动时将使用已保存的 v2rayN 本机 HTTP 入口，并请求管理员授权。",
 	"checking_proxy":                     "正在核对代理和公网出口，并准备应用的独立限制。",
-	"proxy_only":                         "正在监控本次会话使用的 v2rayN 本机 HTTP 入口和固定出口。",
+	"proxy_only":                         "正在监控本次会话的代理入口和固定出口。",
 	"bypass_blocked":                     "WFP 记录到本次应用的受限连接并已阻断。请查看会话状态和阻断记录。",
 	"proxy_unavailable":                  "代理入口失效，已结束本次应用。",
 	"proxy_containment_failed":           "无法确认专用代理的进程监管，会话已停止。",
@@ -460,6 +489,7 @@ var reasonText = map[string]string{
 	"policy_changed":                     "本次限制规则发生变化，已尝试终止受管应用。",
 	"monitor_unavailable":                "无法继续读取阻断事件，已尝试终止受管应用。",
 	"preflight_failed":                   "启动前检查失败，目标应用未获得保护；请查看本次错误记录。",
+	"isolated_launch_failed":             "隔离账户未能打开受管窗口。请查看该会话的 claude-launch.json，确认启动阶段和 Windows 错误。",
 	"sid_termination_pending":            "仍无法确认本次身份下的进程全部退出，保留阻断限制，请显式恢复。",
 	"identity_cleanup_pending":           "临时配置或身份尚未完成清理，限制仍然保留，请显式恢复。",
 	"blocking_not_confirmed":             "完整阻断未能核对，已停止清理并保留现有约束，需要恢复处理。",

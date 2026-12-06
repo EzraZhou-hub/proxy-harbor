@@ -81,6 +81,22 @@ func TestSystemDNSGuardCoversDirectEgressPorts(t *testing.T) {
 	// name service, 3544 Teredo (IPv6 tunnelling over UDP).
 	requireContains(t, source, "53, 853, 5353, 5355, 137, 3544",
 		"direct DNS and tunnelling egress ports must all be blocked")
-	requireContains(t, source, "system_dns_ports[index / 2]",
+	requireContains(t, source, "system_dns_ports[port_index / 2]",
 		"port rules must be generated from the shared port table for both stacks")
+	requireContains(t, source, "SYSTEM_DNS_SERVICE_FIRST 4",
+		"persistent Dnscache filter keys must match those used by earlier releases")
+}
+
+func TestLocalV2rayNRequiresTUNWithoutOwningProxy(t *testing.T) {
+	guardian := nativeSource(t, "guardian.c")
+	requireContains(t, guardian, `BOOL takeover_local_proxy = !wcscmp(lines[0], L"PH8")`,
+		"current-user v2rayN requests need their own protocol for recovery")
+	requireContains(t, guardian, "takeover_local_proxy && !current_user",
+		"the new protocol must be limited to current-user takeover")
+	requireContains(t, guardian, "require_tun = isolated_local_proxy || takeover_local_proxy",
+		"local v2rayN sessions must verify the TUN route")
+	requireContains(t, guardian, "dedicated_proxy ? PROCESS_SET_QUOTA | PROCESS_TERMINATE : 0",
+		"the external v2rayN core must never be owned by the session")
+	requireContains(t, guardian, "dedicated_proxy ? stop_proxy() : 0",
+		"shutdown must leave the external v2rayN core running")
 }

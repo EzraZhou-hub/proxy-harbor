@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { isolatedData, startBackend } from './backend-host'
 
 test('real backend: configuration persists, diagnostics stay unverified, no protected launch', async ({ page }) => {
  const errors: string[] = []
@@ -9,7 +10,7 @@ test('real backend: configuration persists, diagnostics stay unverified, no prot
  page.on('request', request => { if (!request.url().startsWith('http://127.0.0.1:19345') && !request.url().startsWith('data:')) externalRequests.push(request.url()) })
  await page.goto('/')
  await expect(page.getByRole('heading', { name: 'Claude Desktop', exact: true })).toBeVisible()
- await expect(page.getByRole('button', { name: '启动 Claude 并保护', exact: true })).toBeDisabled()
+ await expect(page.getByRole('button', { name: '接管并重启 Claude', exact: true })).toBeDisabled()
  await expect(page.getByRole('button', { name: '本机验证', exact: true })).toHaveCount(0)
  const ip = page.getByLabel('固定代理出口 IPv4')
  const edit = page.getByRole('button', { name: '修改出口设置', exact: true })
@@ -42,7 +43,7 @@ test('real backend: configuration persists, diagnostics stay unverified, no prot
  await page.reload()
  await expect(ip).toHaveValue('8.8.8.8')
  await expect(ip).not.toBeEditable()
- await expect(page.getByRole('button', { name: '启动 Claude 并保护', exact: true })).toBeDisabled()
+ await expect(page.getByRole('button', { name: '接管并重启 Claude', exact: true })).toBeDisabled()
  await page.getByRole('button', { name: '应用管理', exact: true }).click()
  await expect(page.locator('article').getByRole('heading', { name: 'Claude Desktop', exact: true })).toBeVisible()
  await expect(page.getByRole('heading', { name: 'Google Chrome', exact: true })).toHaveCount(0)
@@ -176,45 +177,42 @@ test('an existing legacy session can still be stopped from the overview', async 
  expect(stops).toBe(1)
 })
 
-test('the isolated launch requires a selected HTTPS gateway', async ({ page }) => {
- const starts: unknown[] = []
- let state = {
-  available: true, state: 'idle', applicationId: '', detail: '',
- }
- await page.route('**/wails/runtime', async route => {
-  const { args } = route.request().postDataJSON()
-  if (args?.methodID === 3747138472) return route.fulfill({ json: state })
-  if (args?.methodID === 1302663074) {
-   starts.push(args.args[0])
-   state = { ...state, state: 'preparing', applicationId: 'claude' }
-   return route.fulfill({ json: state })
-  }
-  return route.continue()
- })
- await page.goto('/')
- const start = page.getByRole('button', { name: '启动 Claude 并保护', exact: true })
- await expect(start).toBeDisabled()
- await expect(page.getByText('独立 Windows 账户', { exact: true })).toBeVisible()
- await page.getByRole('button', { name: /^(修改出口设置|配置固定出口)$/ }).click()
- await page.getByLabel('固定代理出口 IPv4').fill('1.1.1.1')
- const save = page.getByRole('button', { name: '保存出口设置', exact: true })
- if (await save.isEnabled()) await save.click()
- await expect(start).toBeDisabled()
- await page.getByRole('button', { name: /^代理配置/ }).click()
- await page.getByRole('button', { name: '添加代理', exact: true }).first().click()
- const modal = page.getByRole('dialog')
- await modal.getByLabel('配置名称').fill('会话网关测试')
- await modal.getByRole('radio', { name: 'HTTPS', exact: true }).check()
- await modal.getByLabel('代理地址').fill('9.9.9.9')
- await modal.getByLabel('端口').fill('443')
- await modal.getByRole('button', { name: '保存配置' }).click()
- await expect(modal).toBeHidden()
- const profile = page.locator('.proxy-card').filter({ hasText: '会话网关测试' })
- const select = profile.getByRole('button', { name: '选中配置', exact: true })
- if (await select.isVisible()) await select.click()
- await page.getByRole('button', { name: '连接概览', exact: true }).click()
- await expect(start).toBeEnabled()
- await start.click()
- await expect(page.getByText(/正在准备/)).toBeVisible()
- expect(starts).toEqual(['claude'])
+test('the desktop defaults to v2rayN takeover with a saved IPv4 and HTTP port', async ({ page }) => {
+ const host = await startBackend(isolatedData('e2e-v2rayn-'), 19346)
+ try {
+  await page.route('**/wails/runtime', async route => {
+   const { args } = route.request().postDataJSON()
+   if (args?.methodID === 3747138472) return route.fulfill({ json: { available: true, takeoverAvailable: true, state: 'idle' } })
+   return route.continue()
+  })
+  await page.goto(host.url)
+  const start = page.getByRole('button', { name: '接管并重启 Claude', exact: true })
+  const port = page.getByLabel('v2rayN 本机 HTTP 端口')
+  await expect(start).toBeDisabled()
+  await expect(port).toHaveValue('10808')
+  await expect(page.getByText('当前 Windows 账户', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '配置固定出口' }).click()
+  await page.getByLabel('固定代理出口 IPv4').fill('1.1.1.1')
+  await port.fill('10809')
+  await page.getByRole('button', { name: '保存出口设置', exact: true }).click()
+  await expect(page.locator('.session-metrics')).toContainText('127.0.0.1:10809')
+  await page.reload()
+  await expect(port).toHaveValue('10809')
+  await expect(start).toBeEnabled()
+  await expect(page.getByRole('button', { name: '使用 HTTPS 网关启动' })).toHaveCount(0)
+
+  await page.getByRole('button', { name: /^代理配置/ }).click()
+  await page.getByRole('button', { name: '添加代理', exact: true }).first().click()
+  const modal = page.getByRole('dialog')
+  await modal.getByLabel('配置名称').fill('会话网关测试')
+  await modal.getByRole('radio', { name: 'HTTPS', exact: true }).check()
+  await modal.getByLabel('代理地址').fill('9.9.9.9')
+  await modal.getByLabel('端口').fill('443')
+  await modal.getByRole('button', { name: '保存配置' }).click()
+  await expect(modal).toBeHidden()
+  await page.getByRole('button', { name: '连接概览', exact: true }).click()
+  await expect(start).toBeEnabled()
+  await expect(page.getByRole('button', { name: '使用 HTTPS 网关启动' })).toBeEnabled()
+  await expect(page.locator('.session-metrics')).toContainText('127.0.0.1:10809')
+ } finally { await host.stop() }
 })

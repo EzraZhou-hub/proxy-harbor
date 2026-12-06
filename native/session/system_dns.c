@@ -7,6 +7,10 @@
 
 static const wchar_t name[] = L"Proxy Harbor session system DNS guard v1";
 
+// Keep the persistent keys for the original DNS, DoT and Dnscache rules.
+// Older sessions may still need to remove these exact filters after upgrade.
+#define SYSTEM_DNS_SERVICE_FIRST 4
+
 // Remote ports blocked for every caller, on IPv4 and IPv6 alike. 53 is
 // traditional DNS, 853 is DNS-over-TLS, 5353 is mDNS, 5355 is LLMNR, 137
 // is the NetBIOS name service, and 3544 is Teredo tunnelling, which would
@@ -32,13 +36,18 @@ static void make_filter(SYSTEM_DNS_GUARD *g, unsigned index, FWPM_FILTER0 *f,
     f->action.type = FWP_ACTION_BLOCK;
     f->weight.type = FWP_UINT8;
     f->weight.uint8 = 15;
-    f->numFilterConditions = index < SYSTEM_DNS_PORT_COUNT * 2 ? 1 : 2;
+    BOOL service = index >= SYSTEM_DNS_SERVICE_FIRST &&
+                   index < SYSTEM_DNS_SERVICE_FIRST + SYSTEM_DNS_SERVICE_RULES;
+    f->numFilterConditions = service ? 2 : 1;
     f->filterCondition = c;
     c[0].matchType = FWP_MATCH_EQUAL;
-    if (index < SYSTEM_DNS_PORT_COUNT * 2) {
+    if (!service) {
+        unsigned port_index = index < SYSTEM_DNS_SERVICE_FIRST
+                                  ? index
+                                  : index - SYSTEM_DNS_SERVICE_RULES;
         c[0].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
         c[0].conditionValue.type = FWP_UINT16;
-        c[0].conditionValue.uint16 = system_dns_ports[index / 2];
+        c[0].conditionValue.uint16 = system_dns_ports[port_index / 2];
     } else {
         c[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         c[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;

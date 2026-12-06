@@ -8,6 +8,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <sddl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <tlhelp32.h>
@@ -79,6 +80,7 @@ static NET_LUID tun_luid;
 static NET_IFINDEX tun_index;
 static BOOL lab, events_saved, emergency;
 static BOOL user_identity, desktop_client, current_user, require_tun, system_dns_enabled, isolated;
+static BOOL dedicated_proxy;
 static SYSTEM_DNS_GUARD dns_guard;
 static HANDLE dns_watch;
 static SESSION_ACCOUNT account;
@@ -280,11 +282,16 @@ static BOOL read_request(const wchar_t *folder, BOOL require_image) {
         }
         lines[i][wcscspn(lines[i], L"\r\n")] = 0;
     }
+    BOOL takeover_local_proxy = !wcscmp(lines[0], L"PH8");
     if (ok) {
         wchar_t *end = NULL;
-        isolated = !wcscmp(lines[0], L"PH6");
-        system_dns_enabled = isolated || !wcscmp(lines[0], L"PH4") || !wcscmp(lines[0], L"PH5");
-        require_tun = !wcscmp(lines[0], L"PH3") || !wcscmp(lines[0], L"PH4");
+        dedicated_proxy = !wcscmp(lines[0], L"PH6");
+        BOOL isolated_local_proxy = !wcscmp(lines[0], L"PH7");
+        isolated = dedicated_proxy || isolated_local_proxy;
+        system_dns_enabled = isolated || takeover_local_proxy ||
+                             !wcscmp(lines[0], L"PH4") || !wcscmp(lines[0], L"PH5");
+        require_tun = isolated_local_proxy || takeover_local_proxy ||
+                      !wcscmp(lines[0], L"PH3") || !wcscmp(lines[0], L"PH4");
         BOOL pinned = system_dns_enabled || require_tun || !wcscmp(lines[0], L"PH2");
         const wchar_t *leaf = wcsrchr(directory, L'\\');
         ok = leaf && !_wcsicmp(leaf + 1, lines[1]) &&
@@ -315,6 +322,8 @@ static BOOL read_request(const wchar_t *folder, BOOL require_image) {
                           &expected_proxy_created) == 3 &&
                  expected_proxy_pid && expected_proxy_created &&
                  ipv4_public(expected_exit);
+            if (takeover_local_proxy && !current_user)
+                ok = FALSE;
             if (ok) {
                 sprintf_s(canonical, sizeof(canonical), "%s %lu %llu",
                           expected_exit, expected_proxy_pid,
@@ -350,7 +359,8 @@ static BOOL read_request(const wchar_t *folder, BOOL require_image) {
 #ifdef PH_CLAUDE_MSIX_DESKTOP
     if (desktop_client)
         ok = ok && claude_msix && (isolated ? !current_user :
-                                   !require_image && !wcscmp(lines[0], L"PH4"));
+                                   takeover_local_proxy ||
+                                   (!require_image && !wcscmp(lines[0], L"PH4")));
 #endif
 #endif
     if (isolated && wcscmp(mode, L"client-user"))
@@ -757,50 +767,100 @@ static DWORD add_component(const wchar_t *path) {
     }
     return error;
 }
-// Walk the managed root's descendant tree by parent PID and cover every
-// distinct image that is not the root image itself. Parent-PID linkage
-// can miss a descendant that deliberately detaches, so this complements
-// rather than replaces the system DNS port rules, the TUN requirement
-// and the periodic exit verification.
+#ifdef PH_CLAUDE_TAKEOVER
+enum process_link { PROCESS_UNCHECKED, PROCESS_VISITING, PROCESS_UNRELATED, PROCESS_DESCENDANT };
+struct process_link_entry {
+    DWORD pid, parent;
+    enum process_link link;
+};
+
+static int compare_process_ids(const void *left, const void *right) {
+    DWORD a = ((const struct process_link_entry *)left)->pid;
+    DWORD b = ((const struct process_link_entry *)right)->pid;
+    return (a > b) - (a < b);
+}
+
+static struct process_link_entry *find_process(struct process_link_entry *entries, size_t count,
+                                               DWORD pid) {
+    const struct process_link_entry key = {pid, 0, PROCESS_UNCHECKED};
+    return bsearch(&key, entries, count, sizeof(*entries), compare_process_ids);
+}
+
+static BOOL is_descendant(struct process_link_entry *entries, size_t count,
+                          struct process_link_entry *entry, DWORD root) {
+    struct process_link_entry *ancestor = entry;
+    while (ancestor && ancestor->link == PROCESS_UNCHECKED) {
+        ancestor->link = PROCESS_VISITING;
+        if (ancestor->parent == root)
+            break;
+        ancestor = find_process(entries, count, ancestor->parent);
+    }
+    BOOL descendant = ancestor &&
+                      (ancestor->parent == root || ancestor->link == PROCESS_DESCENDANT);
+    // Cache the result for this chain. A cycle cannot reach the root.
+    while (entry && entry->link == PROCESS_VISITING) {
+        entry->link = descendant ? PROCESS_DESCENDANT : PROCESS_UNRELATED;
+        if (entry->parent == root)
+            break;
+        entry = find_process(entries, count, entry->parent);
+    }
+    return descendant;
+}
+
+static DWORD read_process_snapshot(struct process_link_entry **entries, size_t *count) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    size_t capacity = 0;
+    DWORD error = 0;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (*count == capacity) {
+            if (capacity > SIZE_MAX / sizeof(**entries) / 2) {
+                error = ERROR_OUTOFMEMORY;
+                break;
+            }
+            size_t next = capacity ? capacity * 2 : 128;
+            struct process_link_entry *grown = realloc(*entries, next * sizeof(*grown));
+            if (!grown) {
+                error = ERROR_OUTOFMEMORY;
+                break;
+            }
+            *entries = grown;
+            capacity = next;
+        }
+        struct process_link_entry link = {entry.th32ProcessID, entry.th32ParentProcessID, PROCESS_UNCHECKED};
+        (*entries)[(*count)++] = link;
+    }
+    if (!error) {
+        DWORD enumeration_error = GetLastError();
+        if (enumeration_error != ERROR_NO_MORE_FILES)
+            error = enumeration_error;
+    }
+    CloseHandle(snapshot);
+    return error;
+}
+#endif
+
+// Cover each distinct image in the managed root's descendant tree.
+// Parent-PID linkage can miss a descendant that detaches from that tree.
 static DWORD scan_components(void) {
 #ifndef PH_CLAUDE_TAKEOVER
     return 0;
 #else
     if (!current_user || !takeover.root_pid)
         return 0;
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
-        return GetLastError();
-    PROCESSENTRY32W entries[256];
-    unsigned count = 0;
-    PROCESSENTRY32W entry = {0};
-    entry.dwSize = sizeof(entry);
-    for (BOOL more = Process32FirstW(snapshot, &entry); more && count < 256;
-         more = Process32NextW(snapshot, &entry))
-        entries[count++] = entry;
-    CloseHandle(snapshot);
-    DWORD members[256];
-    unsigned member_count = 0;
-    members[member_count++] = takeover.root_pid;
-    for (BOOL grew = TRUE; grew;) {
-        grew = FALSE;
-        for (unsigned i = 0; i < count; ++i) {
-            DWORD pid = entries[i].th32ProcessID;
-            BOOL member = FALSE, listed = FALSE;
-            for (unsigned j = 0; j < member_count; ++j) {
-                listed = listed || members[j] == pid;
-                member = member || members[j] == entries[i].th32ParentProcessID;
-            }
-            if (!member || listed || member_count >= 256)
-                continue;
-            members[member_count++] = pid;
-            grew = TRUE;
-        }
-    }
-    DWORD error = 0;
-    for (unsigned i = 1; i < member_count && !error; ++i) {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                     members[i]);
+    struct process_link_entry *entries = NULL;
+    size_t count = 0;
+    DWORD error = read_process_snapshot(&entries, &count);
+    if (!error && count)
+        qsort(entries, count, sizeof(*entries), compare_process_ids);
+    for (size_t i = 0; i < count && !error; ++i) {
+        if (entries[i].pid == takeover.root_pid ||
+            !is_descendant(entries, count, &entries[i], takeover.root_pid))
+            continue;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entries[i].pid);
         if (!process)
             // The descendant already exited, or was never ours to open;
             // a short-lived helper needs no rule once it is gone.
@@ -816,6 +876,7 @@ static DWORD scan_components(void) {
         }
         CloseHandle(process);
     }
+    free(entries);
     return error;
 #endif
 }
@@ -1706,45 +1767,63 @@ static DWORD unregister_claude(void) {
     return error;
 }
 
-static DWORD resume_claude(DWORD pid) {
+static DWORD resume_claude(HANDLE launcher, DWORD *pid, const char **stage) {
+    *stage = "handoff_open";
     wchar_t path[1200];
     swprintf_s(path, ARRAYSIZE(path), L"%ls\\claude-suspended.txt", account.profile);
     HANDLE file = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE)
-        return GetLastError();
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_SHARING_VIOLATION
+                   ? ERROR_IO_PENDING : error;
+    }
+    *stage = "handoff_record";
     BY_HANDLE_FILE_INFORMATION info;
-    char record[96] = {0}, canonical[96];
-    DWORD bytes = 0;
-    DWORD recorded_pid = 0, thread_id = 0;
-    ULONGLONG born = 0;
+    char record[128] = {0}, canonical[128];
+    DWORD bytes = 0, recorded_pid = 0, thread_id = 0;
+    ULONGLONG born = 0, process_handle = 0, thread_handle = 0;
     BOOL valid = GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
                  !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
                  info.nNumberOfLinks == 1 && !info.nFileSizeHigh && info.nFileSizeLow < sizeof(record) &&
                  ReadFile(file, record, sizeof(record) - 1, &bytes, NULL) && bytes == info.nFileSizeLow &&
-                 sscanf_s(record, "%lu %lu %llu", &recorded_pid, &thread_id, &born) == 3 &&
-                 recorded_pid == pid && thread_id && born &&
-                 sprintf_s(canonical, sizeof(canonical), "%lu %lu %llu\n", pid, thread_id, born) == (int)bytes &&
+                 sscanf_s(record, "%lu %lu %llu %llu %llu", &recorded_pid, &thread_id, &born,
+                          &process_handle, &thread_handle) == 5 &&
+                 recorded_pid && recorded_pid < 0x80000000 && thread_id && born &&
+                 process_handle && thread_handle &&
+                 sprintf_s(canonical, sizeof(canonical), "%lu %lu %llu %llu %llu\n",
+                           recorded_pid, thread_id, born, process_handle, thread_handle) == (int)bytes &&
                  !memcmp(record, canonical, bytes);
     CloseHandle(file);
     if (!valid)
         return ERROR_INVALID_DATA;
-    HANDLE app = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE |
-                                 PROCESS_SET_QUOTA | SYNCHRONIZE, FALSE, pid);
-    if (!app)
+
+    HANDLE app = NULL, thread = NULL;
+    *stage = "process_handle";
+    if (!DuplicateHandle(launcher, (HANDLE)(ULONG_PTR)process_handle, GetCurrentProcess(), &app,
+                         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE,
+                         FALSE, 0))
         return GetLastError();
-    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, FALSE, thread_id);
     BOOL belongs = FALSE;
     DWORD error = 0;
-    if (!thread)
-        error = 0x82010000 | (GetLastError() & 0xffff);
-    else if (GetProcessIdOfThread(thread) != pid || creation(app) != born ||
-             !ClaudeMSIXMatches(app, images[0], claude_package, account.sid) ||
-             WaitForSingleObject(app, 0) != WAIT_TIMEOUT)
-        error = 0x82020000;
-    else if (!IsProcessInJob(app, job, &belongs))
-        error = 0x82030000 | (GetLastError() & 0xffff);
-    else if (!belongs) {
+    *stage = "thread_handle";
+    if (!DuplicateHandle(launcher, (HANDLE)(ULONG_PTR)thread_handle, GetCurrentProcess(), &thread,
+                         THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        error = GetLastError();
+    } else {
+        *stage = "process_identity";
+        if (GetProcessId(app) != recorded_pid || GetThreadId(thread) != thread_id ||
+            GetProcessIdOfThread(thread) != recorded_pid || creation(app) != born ||
+            !ClaudeMSIXMatches(app, images[0], claude_package, account.sid) ||
+            WaitForSingleObject(app, 0) != WAIT_TIMEOUT)
+            error = ERROR_INVALID_OWNER;
+    }
+    if (!error) {
+        *stage = "job_membership";
+        if (!IsProcessInJob(app, job, &belongs))
+            error = GetLastError();
+    }
+    if (!error && !belongs) {
         // AppX activation can run in a Windows Job outside the launcher's
         // hierarchy. Windows only permits nesting into an empty new Job.
         HANDLE app_job = CreateJobObjectW(NULL, NULL);
@@ -1760,23 +1839,30 @@ static DWORD resume_claude(DWORD pid) {
             CloseHandle(app_job);
     }
     if (!error) {
+        *stage = "policy_verification";
         if (exit_stop_reason() || !tun_ok(FALSE) ||
-            WaitForSingleObject(parent, 0) != WAIT_TIMEOUT || listener_pid() != expected_proxy_pid ||
-            !verify_filters() || blocked_event() != 0 || (system_dns_enabled && SystemDNSVerify(&dns_guard)))
+            WaitForSingleObject(parent, 0) != WAIT_TIMEOUT ||
+            WaitForSingleObject(proxy_process, 0) != WAIT_TIMEOUT || listener_pid() != expected_proxy_pid ||
+            !verify_filters() || blocked_event() != 0 || (system_dns_enabled && SystemDNSVerify(&dns_guard))) {
             error = ERROR_INVALID_STATE;
-        else
-            error = ResumeThread(thread) == 1 ? 0 : ERROR_INVALID_STATE;
+        } else {
+            *stage = "thread_resume";
+            DWORD previous = ResumeThread(thread);
+            if (previous != 1)
+                error = previous == MAXDWORD ? GetLastError() : ERROR_INVALID_STATE;
+        }
     }
     if (thread)
         CloseHandle(thread);
     CloseHandle(app);
+    if (!error)
+        *pid = recorded_pid;
     return error;
 }
 
 static DWORD await_claude(HANDLE launcher) {
     ULONGLONG deadline = GetTickCount64() + 27000;
-    DWORD wait;
-    do {
+    while (GetTickCount64() < deadline) {
         if (exit_stop_reason() || !tun_ok(FALSE) ||
             WaitForSingleObject(parent, 0) != WAIT_TIMEOUT ||
             WaitForSingleObject(proxy_process, 0) != WAIT_TIMEOUT || listener_pid() != expected_proxy_pid ||
@@ -1785,32 +1871,38 @@ static DWORD await_claude(HANDLE launcher) {
             return ERROR_INVALID_STATE;
         if (stop_requested())
             return ERROR_CANCELLED;
-        wait = WaitForSingleObject(launcher, 200);
-    } while (wait == WAIT_TIMEOUT && GetTickCount64() < deadline);
-    if (wait != WAIT_OBJECT_0)
-        return wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
-    DWORD pid;
-    if (!GetExitCodeProcess(launcher, &pid))
-        return GetLastError();
-    if (!pid || pid >= 0x80000000) {
-        char report[96];
-        sprintf_s(report, sizeof(report), "{\"helperStatus\":\"0x%08lx\"}\n", pid);
-        write_file(L"claude-launch.json", report);
-        return ERROR_PROCESS_ABORTED;
+        DWORD wait = WaitForSingleObject(launcher, 200);
+        if (wait == WAIT_OBJECT_0) {
+            DWORD code;
+            if (!GetExitCodeProcess(launcher, &code))
+                return GetLastError();
+            char report[96];
+            sprintf_s(report, sizeof(report), "{\"helperStatus\":\"0x%08lx\"}\n", code);
+            write_file(L"claude-launch.json", report);
+            return ERROR_PROCESS_ABORTED;
+        }
+        if (wait != WAIT_TIMEOUT)
+            return GetLastError();
+
+        DWORD pid;
+        const char *stage;
+        DWORD error = resume_claude(launcher, &pid, &stage);
+        if (error == ERROR_IO_PENDING)
+            continue;
+        char report[128];
+        if (error) {
+            sprintf_s(report, sizeof(report), "{\"resumeError\":%lu,\"stage\":\"%s\"}\n", error, stage);
+            write_file(L"claude-launch.json", report);
+            return error;
+        }
+        sprintf_s(report, sizeof(report), "{\"pid\":%lu,\"packageVerified\":true,\"jobVerified\":true}\n", pid);
+        if (!write_file(L"claude-launch.json", report))
+            return ERROR_WRITE_FAULT;
+        child_pid = pid;
+        return ERROR_SUCCESS;
     }
-    DWORD error = resume_claude(pid);
-    if (error) {
-        char report[96];
-        sprintf_s(report, sizeof(report), "{\"resumeError\":%lu}\n", error);
-        write_file(L"claude-launch.json", report);
-        return error;
-    }
-    char report[96];
-    sprintf_s(report, sizeof(report), "{\"pid\":%lu,\"packageVerified\":true,\"jobVerified\":true}\n", pid);
-    if (!write_file(L"claude-launch.json", report))
-        return ERROR_WRITE_FAULT;
-    child_pid = pid;
-    return 0;
+    write_file(L"claude-launch.json", "{\"stage\":\"handoff_timeout\"}\n");
+    return ERROR_TIMEOUT;
 }
 #endif
 static DWORD launch(void) {
@@ -2711,7 +2803,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (recover) {
         reason = "recovered";
-        if (isolated) {
+        if (dedicated_proxy) {
             HANDLE worker = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                                         FALSE, expected_proxy_pid);
             ULONGLONG born = worker ? creation(worker) : 0;
@@ -2757,7 +2849,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     DWORD proxy_pid = listener_pid();
     proxy_process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION |
-                                    (isolated ? PROCESS_SET_QUOTA | PROCESS_TERMINATE : 0),
+                                    (dedicated_proxy ? PROCESS_SET_QUOTA | PROCESS_TERMINATE : 0),
                                 FALSE, proxy_pid);
     if (!proxy_process) {
         error_code = GetLastError();
@@ -2771,7 +2863,17 @@ int wmain(int argc, wchar_t **argv) {
         reason = "proxy_owner_changed";
         goto finish;
     }
-    if (isolated) {
+    if (desktop_client && require_tun) {
+        DWORD core_pid = 0;
+        ULONGLONG core_created = 0;
+        if (!v2rayn_owner(&core_pid, &core_created) ||
+            core_pid != expected_proxy_pid || core_created != expected_proxy_created) {
+            error_code = ERROR_INVALID_OWNER;
+            reason = "proxy_owner_changed";
+            goto finish;
+        }
+    }
+    if (dedicated_proxy) {
         error_code = contain_proxy();
         if (error_code) {
             reason = "proxy_containment_failed";
@@ -2875,6 +2977,8 @@ int wmain(int argc, wchar_t **argv) {
         const char *fault = exit_stop_reason();
         if (fault)
             reason = fault;
+        else if (isolated)
+            reason = "isolated_launch_failed";
         goto finish;
     }
     running = TRUE;
@@ -2970,7 +3074,7 @@ finish:
         SetEvent(stop_checks);
     if (isolated && !recover) {
         DWORD block = installed ? install(TRUE) : 0;
-        DWORD closed = stop_proxy();
+        DWORD closed = dedicated_proxy ? stop_proxy() : 0;
         if (installed)
             status("blocking", reason);
         if (block || closed) {

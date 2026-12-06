@@ -8,7 +8,7 @@
 | --- | --- |
 | [main.go](main.go)、[tray_desktop.go](tray_desktop.go) | 创建窗口、处理单实例和托盘、管理桌面进程生命周期 |
 | [internal/desktop](internal/desktop/) | 暴露桌面绑定，调用配置与受管会话接口 |
-| [internal/session](internal/session/) | 定位 Claude 安装、确认 v2rayN 监听者、发起守护程序以及读取会话状态 |
+| [internal/session](internal/session/) | 定位 Claude 安装、准备隔离会话代理、发起守护程序以及读取会话状态 |
 | [internal/core](internal/core/)、[internal/store](internal/store/) | 代理和固定出口配置、并发保存与损坏恢复 |
 | [frontend](frontend/) | Vue 3 界面和 Playwright 回归 |
 | [native/session](../../native/session/) | 原生守护、进程树监管、WFP 和系统 DNS 规则 |

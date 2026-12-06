@@ -57,7 +57,7 @@ func startIsolatedProxy(ip string, gateway domain.ProxyProfile) (ProxyEndpoint, 
 		close(done)
 	}()
 	pid := uint32(cmd.Process.Pid)
-	created, err := isolatedProxyCreation(pid)
+	created, err := processCreationByPID(pid)
 	endpoint := ProxyEndpoint{IPv4: ip, Port: port, PID: pid, Created: created}
 	if err != nil || !endpoint.valid() {
 		cmd.Process.Kill()

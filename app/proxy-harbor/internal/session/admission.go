@@ -18,9 +18,10 @@ import (
 var admissionRecord []byte
 
 type guardianAdmission struct {
-	ClaudeDesktop bool   `json:"claudeDesktop"`
-	Quarantined   bool   `json:"quarantined"`
-	SHA           string `json:"guardianSha256"`
+	ClaudeDesktop  bool   `json:"claudeDesktop"`
+	ClaudeTakeover bool   `json:"claudeTakeover"`
+	Quarantined    bool   `json:"quarantined"`
+	SHA            string `json:"guardianSha256"`
 }
 
 func admission() (bool, string) {
@@ -43,6 +44,10 @@ func readAdmission(data []byte) guardianAdmission {
 func DesktopAdmitted() bool {
 	accepted, hash := admission()
 	return runtime.GOOS == "windows" && runtime.GOARCH == "amd64" && accepted && hash != ""
+}
+
+func takeoverAdmitted() bool {
+	return DesktopAdmitted() && readAdmission(admissionRecord).ClaudeTakeover
 }
 func helperApproved(path string) bool {
 	file, err := verifiedHelper(path)

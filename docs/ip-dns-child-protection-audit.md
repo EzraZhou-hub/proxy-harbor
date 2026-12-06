@@ -1,5 +1,7 @@
 # 子进程 IP / DNS / IPv6 保护审计与修复（未发布）
 
+本页记录最初的代码级审计。1.4.0 当前候选默认通过现有 v2rayN 接管当前 Windows 账户中的 Claude，实际使用与验证范围见[发布准备](release-1.4.0-prep.md)。
+
 日期：2026-12-04。本轮只在云端做代码级审计与修改，**没有在真实 Windows 上编译或运行**，也没有同步到任何发行包。原生守护的指纹文件 `app/proxy-harbor/internal/session/approved_guardian.json` 有意保持旧值：源码哈希已与旧指纹不一致，`scripts/build-guardian.ps1` 因此不会复用旧守护二进制，本机重新编译后必须按既有发布流程更新指纹与 `sourceHashes`，在此之前桌面端会拒绝新编译的守护（指纹不匹配），这是预期行为。
 
 ## 一、审计结论（逐项证据）

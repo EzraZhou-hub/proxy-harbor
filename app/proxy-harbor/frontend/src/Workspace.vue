@@ -13,7 +13,7 @@ const page = ref<Page>('overview')
 const navigation = [
  { id: 'overview' as Page, name: '连接概览', icon: 'grid', description: '查看会话状态，管理固定代理出口。' },
  { id: 'applications' as Page, name: '应用管理', icon: 'apps', description: '查看受保护的应用和域名参考。' },
- { id: 'proxies' as Page, name: '代理配置', icon: 'proxy', description: '为隔离会话选择固定的 HTTPS 网关。' },
+ { id: 'proxies' as Page, name: '代理配置', icon: 'proxy', description: '管理代理配置和可选的 HTTPS 网关。' },
  { id: 'diagnostics' as Page, name: '诊断与日志', icon: 'activity', description: '核对退出原因、出口观测和本机环境。' },
 ]
 const currentPage = computed(() => navigation.find(item => item.id === page.value)!)
@@ -38,6 +38,7 @@ const stopRequested = ref(false)
 const defaultHTTPPort = 10808
 const editingNetwork = ref(false)
 const expectedExit = ref('')
+const httpPort = ref<number | ''>(defaultHTTPPort)
 const exitInput = ref<HTMLInputElement | null>(null)
 const editNetworkButton = ref<HTMLButtonElement | null>(null)
 let statusTimer: ReturnType<typeof setInterval> | undefined
@@ -71,24 +72,25 @@ const sessionTone = computed(() => {
 const claudeSession = computed(() => managed.value?.applicationId === 'claude')
 const savedExit = computed(() => snapshot.value?.config.expectedProxyIPv4 ?? '')
 const savedHTTPPort = computed(() => snapshot.value?.config.v2rayNHTTPPort || defaultHTTPPort)
-const networkDirty = computed(() => expectedExit.value !== savedExit.value)
+const networkDirty = computed(() => expectedExit.value !== savedExit.value || httpPort.value !== savedHTTPPort.value)
 const displayedExit = computed(() => managedActive.value
  ? managed.value?.expectedProxyIPv4 || managed.value?.proxyExit || '待核对'
  : savedExit.value || '待保存')
 const displayedHTTPPort = computed(() => managed.value?.v2rayNHTTPPort)
 const claudeStartBlocked = computed(() => !managed.value?.available || statusIssue.value || busy.value ||
  !!managedBusy.value || managedActive.value || needsRecovery.value || cleaningCookies.value ||
- !savedExit.value || networkDirty.value || !gatewaySelected.value)
+ !savedExit.value || networkDirty.value)
+const takeoverStartBlocked = computed(() => claudeStartBlocked.value || !managed.value?.takeoverAvailable)
 const sessionConfigLocked = computed(() => managedActive.value || !!managedBusy.value || needsRecovery.value)
 const sessionDescription = computed(() => {
  if (statusIssue.value) return '正在重试读取守护状态。'
  if (stopRequested.value && status.value !== 'blocking') return '已请求结束会话，正在核对清理状态。'
  if (!managed.value) return '正在读取本机守护程序状态。'
  if (!managed.value.available || status.value !== 'idle') return managed.value.detail
- if (!savedExit.value) return '请保存网关的固定公网出口 IPv4。'
- if (!gatewaySelected.value) return '请在代理配置中选用以 IPv4 为地址的 HTTPS 网关。'
+ if (!savedExit.value) return '请保存 v2rayN 节点的固定公网出口 IPv4。'
  if (networkDirty.value) return '有尚未保存的出口设置，请先保存。'
- return '启动时会建立专用代理、核对固定出口，并在启动应用前安装网络规则。'
+ if (!managed.value.takeoverAvailable) return '当前守护程序未开放 Windows 账户接管。'
+ return '请保存 Claude 中的工作并开启 v2rayN 全局模式与 TUN。核对代理和固定出口后，程序会重启已有的 Claude。'
 })
 const observedExit = computed(() => managed.value?.exitCheckedAt
  ? managed.value.lastObservedExit || '查询失败'
@@ -165,6 +167,7 @@ async function openExitSetup() {
 }
 async function closeNetworkEditor() {
  expectedExit.value = savedExit.value
+ httpPort.value = savedHTTPPort.value
  editingNetwork.value = false
  await nextTick()
  editNetworkButton.value?.focus()
@@ -177,6 +180,7 @@ async function cancelNetworkEdit() {
 function accept(value: Snapshot) {
  const previousExit = snapshot.value?.config.expectedProxyIPv4 ?? ''
  if (!editingNetwork.value || expectedExit.value === previousExit) expectedExit.value = value.config.expectedProxyIPv4 ?? ''
+ if (!editingNetwork.value || httpPort.value === savedHTTPPort.value) httpPort.value = value.config.v2rayNHTTPPort || defaultHTTPPort
  snapshot.value = value
 }
 function messageOf(value: unknown) { return value instanceof Error ? value.message : String(value) }
@@ -227,7 +231,7 @@ async function saveProxy() {
 async function saveSessionNetwork() {
  if (!editingNetwork.value || busy.value || managedBusy.value || !networkDirty.value) return
  const ip = expectedExit.value
- await run(() => backend.SaveSessionNetwork(ip, savedHTTPPort.value), '出口设置已保存，下次启动会话时生效。')
+ await run(() => backend.SaveSessionNetwork(ip, Number(httpPort.value)), '出口设置已保存，下次启动会话时生效。')
  if (!error.value) await closeNetworkEditor()
 }
 async function openConfigDirectory() {
@@ -352,10 +356,12 @@ onUnmounted(() => {
         :disabled="!!managedBusy || stopRequested || status === 'blocking'" @click="managedAction('stop', () => backend.StopManagedApplication())">
         <Icon name="close" :size="16" />{{ stopRequested || status === 'blocking' ? '正在结束…' : claudeSession ? '结束 Claude 会话' : '结束当前会话' }}
        </button>
-       <button v-else class="button primary" :disabled="claudeStartBlocked"
+       <button v-else class="button primary" :disabled="takeoverStartBlocked"
         @click="managedAction('start', () => backend.StartManagedApplication('claude'))">
-        <Icon name="shield" :size="16" />{{ managedBusy === 'start' ? '正在请求管理员授权…' : '启动 Claude 并保护' }}
+        <Icon name="shield" :size="16" />{{ managedBusy === 'start' ? '正在请求管理员授权…' : '接管并重启 Claude' }}
        </button>
+       <button v-if="gatewaySelected && !managedActive && !needsRecovery" class="button" :disabled="claudeStartBlocked"
+        @click="managedAction('start', () => backend.StartManagedApplicationWithGateway('claude'))">使用 HTTPS 网关启动</button>
        <button v-if="!editingNetwork" ref="editNetworkButton"
         :class="['button', { primary: !savedExit && !managedActive && !needsRecovery }]"
         aria-controls="fixed-exit-form"
@@ -366,7 +372,7 @@ onUnmounted(() => {
      <dl class="session-metrics">
       <div><dt><Icon name="globe" :size="16" />{{ managedActive ? '当前会话固定公网 IPv4' : '固定公网 IPv4' }}</dt><dd :class="{ mono: displayedExit.includes('.') }">{{ displayedExit }}</dd></div>
       <div v-if="managedActive && displayedHTTPPort"><dt><Icon name="proxy" :size="16" />当前会话 HTTP 入口</dt><dd class="mono">127.0.0.1:{{ displayedHTTPPort }}</dd></div>
-      <div v-else><dt><Icon name="proxy" :size="16" />会话网关</dt><dd>{{ gatewaySelected ? selected?.name : '待选用 HTTPS 网关' }}</dd></div>
+      <div v-else><dt><Icon name="proxy" :size="16" />v2rayN 本机入口</dt><dd class="mono">127.0.0.1:{{ savedHTTPPort }}</dd></div>
      </dl>
     </section>
 
@@ -378,12 +384,15 @@ onUnmounted(() => {
          <input id="expected-exit" ref="exitInput" v-model.trim="expectedExit" class="mono" maxlength="15"
           autocomplete="off" spellcheck="false" placeholder="节点的公网 IPv4"
           :readonly="!editingNetwork" :disabled="busy || !!managedBusy" aria-describedby="exit-hint" />
+         <label for="v2rayn-http-port">v2rayN 本机 HTTP 端口</label>
+         <input id="v2rayn-http-port" v-model.number="httpPort" class="mono" type="number" min="1024" max="65535"
+          required :readonly="!editingNetwork" :disabled="busy || !!managedBusy" />
        <p v-if="editingNetwork" id="exit-hint" class="field-note" :class="{ 'pending-text': networkDirty }">
-        {{ networkDirty ? '有尚未保存的出口设置。' : '填写网关实际使用的公网出口 IPv4。' }}
+        {{ networkDirty ? '有尚未保存的出口设置。' : '填写代理实际使用的公网出口 IPv4。' }}
         <template v-if="managedActive">本次修改在下次启动会话时生效。</template>
        </p>
        <p v-else id="exit-hint" class="field-note">
-        网关的连接地址在「代理配置」中选择。
+        本机入口使用 v2rayN 的 HTTP 或混合端口。
        </p>
        <div v-if="editingNetwork" class="inline-actions exit-actions">
         <button class="button primary" type="submit" :disabled="busy || !!managedBusy || !networkDirty">保存出口设置</button>
@@ -393,13 +402,13 @@ onUnmounted(() => {
      </section>
 
      <section class="panel panel-body" aria-labelledby="scope-title">
-      <h2 id="scope-title">隔离范围</h2>
+      <h2 id="scope-title">会话保护</h2>
       <ul class="scope-list">
        <li><Icon name="apps" /><div>
-        <strong>独立 Windows 账户</strong>
-        <p>Claude 和同一账户下启动的工具共用网络规则。受管窗口使用独立配置和登录。</p>
+        <strong>当前 Windows 账户</strong>
+        <p>v2rayN 接管使用原有的 Claude 配置和登录。可选的 HTTPS 网关入口使用独立临时账户。</p>
        </div></li>
-       <li><Icon name="proxy" /><div><strong>固定代理入口</strong><p>只允许连接本次会话的专用代理。代理通过所选 HTTPS 网关转发，并核对固定出口。</p></div></li>
+       <li><Icon name="proxy" /><div><strong>固定代理入口</strong><p>守护程序限制 Claude 和已识别子进程的公网直连，并持续核对固定出口。</p></div></li>
        <li><Icon name="tray" /><div><strong>收起窗口后继续保护</strong><p>关闭窗口会收起到托盘。彻底退出请使用托盘菜单中的「退出 Proxy Harbor」。</p></div></li>
        <li><Icon name="globe" /><div><strong>系统 DNS 临时限制</strong><p>启动需管理员授权。保护期间可能影响其他程序的传统 DNS 查询。</p></div></li>
       </ul>

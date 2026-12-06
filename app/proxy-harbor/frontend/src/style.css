@@ -315,6 +315,7 @@ h3, h4 { font-size: inherit; font-weight: 600; }
   gap: 20px;
 }
 .exit-form { margin-top: 16px; }
+.exit-form input + label { margin-top: 12px; }
 .exit-actions { margin-top: 16px; }
 label, legend { display: block; color: var(--muted); font-size: var(--small); }
 label + input { margin-top: 4px; }

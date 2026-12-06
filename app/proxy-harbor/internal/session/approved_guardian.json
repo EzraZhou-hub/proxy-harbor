@@ -2,15 +2,15 @@
   "schemaVersion": 1,
   "accepted": false,
   "claudeDesktop": true,
-  "claudeTakeover": false,
+  "claudeTakeover": true,
   "quarantined": false,
-  "scope": "Windows x64 PH6 isolated Windows user, session-owned HTTPS proxy worker, and SID-scoped WFP rules. Legacy records remain recoverable. This candidate has no Claude runtime acceptance.",
+  "scope": "Windows x64 PH8 current-user Claude takeover through existing v2rayN HTTP and TUN, image plus SID WFP rules. PH6 dedicated HTTPS and legacy session recovery retained. Claude runtime acceptance is pending.",
   "evidenceBundle": "",
-  "guardianSha256": "8a4917c403b1615dab6d2103152401fdceb9296a7099f51687931fe8db507b1a",
+  "guardianSha256": "10bb5650b194a1d78b64cd87d91b39daf6189383d68431e0dff46fa4ae0660f9",
   "sourceHashes": [
     {
       "path": "native/session/guardian.c",
-      "sha256": "504c3b8ccbf2ac39b7cffdfcd0f40e10bd4d16fa55066c5bec0a5a7c49e88e63"
+      "sha256": "953a66d8b811c24c6ae5da02d93f63b7819ba85a2469a03b7cd3df0fd65670b4"
     },
     {
       "path": "native/session/account.c",
@@ -30,15 +30,15 @@
     },
     {
       "path": "native/session/system_dns.c",
-      "sha256": "592ccea2a42d8c59a12b0004409a24fb7b74efcd09fcee1d320603e9097fc9ba"
+      "sha256": "fc13c5f6d59d7045989c9c49f6e84292f4cf46a20836c8278ead7e9931876d50"
     },
     {
       "path": "native/session/system_dns.h",
-      "sha256": "84d1ad6ba2894e5877e3c7178e4e811206f24f58c7f7e24777df18658b6ec1ee"
+      "sha256": "9e65b406dd2f9ce38a12d22f0680ca71a41a66269eb6f18551f02dd85d0c71b3"
     },
     {
       "path": "native/session/claude_msix.c",
-      "sha256": "2e25a196e120d40372245d4310c7893bd364885f30dce6499e981dc672e3c002"
+      "sha256": "a0acc5438e673404ab95a67c5c03c9fe404b78d9e584b083358dc138637cf8c4"
     },
     {
       "path": "native/session/claude_msix.h",
@@ -61,6 +61,6 @@
       "sha256": "c496f7ec7775b3f06647f61be484a096bafe1796c15f2558df26e25f3d8dfe11"
     }
   ],
-  "verification": "compile_only_for_claude; offline_session_policy_and_transport_checks_recapped_in_release_evidence",
-  "releaseEvidence": "docs/isolated-session-prototype.md"
+  "verification": "windows_x64_compiled_and_offline_policy_checks; claude_runtime_pending",
+  "releaseEvidence": "docs/release-1.4.0-prep.md"
 }

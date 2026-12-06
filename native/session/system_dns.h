@@ -4,7 +4,7 @@
 
 // Port rules come in IPv4/IPv6 pairs, one pair per entry in
 // system_dns_ports (system_dns.c): traditional DNS, DNS-over-TLS, mDNS,
-// LLMNR, NetBIOS name service and Teredo. The last two rules bind the
+// LLMNR, NetBIOS name service and Teredo. Rules 4 and 5 bind the
 // Dnscache service identity itself on every port. Blocking the port on
 // both stacks is what keeps a managed child from resolving directly when
 // it bypasses the Dnscache service; the service rules alone cannot do

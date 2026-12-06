@@ -33,6 +33,14 @@ func (s *DesktopService) ManagedStatus() domain.ManagedSession {
 	return status
 }
 func (s *DesktopService) StartManagedApplication(id string) (domain.ManagedSession, error) {
+	return s.startManagedApplication(id, false)
+}
+
+func (s *DesktopService) StartManagedApplicationWithGateway(id string) (domain.ManagedSession, error) {
+	return s.startManagedApplication(id, true)
+}
+
+func (s *DesktopService) startManagedApplication(id string, useGateway bool) (domain.ManagedSession, error) {
 	if !nativeSessionsAllowed() {
 		return s.ManagedStatus(), fmt.Errorf("%s", desktopSessionRequired)
 	}
@@ -49,6 +57,9 @@ func (s *DesktopService) StartManagedApplication(id string) (domain.ManagedSessi
 	}
 	for _, app := range snapshot.Config.Applications {
 		if app.ID == id {
+			if !useGateway {
+				return s.managed.StartClaudeV2rayN(snapshot.Config.ExpectedProxyIPv4, snapshot.Config.V2rayNHTTPPort)
+			}
 			for _, profile := range snapshot.Config.Profiles {
 				if profile.ID == snapshot.Config.SelectedProfileID {
 					return s.managed.StartClaude(snapshot.Config.ExpectedProxyIPv4, profile)

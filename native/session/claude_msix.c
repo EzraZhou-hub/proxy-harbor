@@ -225,6 +225,36 @@ DWORD ClaudeMSIXUnregister(SESSION_ACCOUNT *account, const wchar_t *diagnostic_p
     return size > 0 ? appx(script, 30000, diagnostic_path, NULL) : ERROR_INVALID_PARAMETER;
 }
 
+static BOOL write_suspended_process(const PROCESS_INFORMATION *app, PSID sid) {
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(app->hProcess, &created, &exited, &kernel, &user))
+        return FALSE;
+    wchar_t *sid_text = NULL, acl[256];
+    if (!ConvertSidToStringSidW(sid, &sid_text))
+        return FALSE;
+    int size = swprintf_s(acl, ARRAYSIZE(acl), L"D:P(A;;GA;;;SY)(A;;GR;;;BA)(A;;GA;;;%ls)", sid_text);
+    LocalFree(sid_text);
+    SECURITY_ATTRIBUTES security = {sizeof(security), NULL, FALSE};
+    if (size < 0 || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        acl, SDDL_REVISION_1, &security.lpSecurityDescriptor, NULL))
+        return FALSE;
+    HANDLE handoff = CreateFileW(L"claude-suspended.txt", GENERIC_WRITE, 0, &security,
+                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    LocalFree(security.lpSecurityDescriptor);
+    if (handoff == INVALID_HANDLE_VALUE)
+        return FALSE;
+    ULONGLONG born = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
+    char record[128];
+    int length = sprintf_s(record, sizeof(record), "%lu %lu %llu %llu %llu\n",
+                           app->dwProcessId, app->dwThreadId, born,
+                           (ULONGLONG)(ULONG_PTR)app->hProcess, (ULONGLONG)(ULONG_PTR)app->hThread);
+    DWORD written;
+    BOOL ok = length > 0 && WriteFile(handoff, record, (DWORD)length, &written, NULL) &&
+              written == (DWORD)length;
+    CloseHandle(handoff);
+    return ok;
+}
+
 DWORD ClaudeMSIXLaunch(const wchar_t *image, unsigned proxy_port) {
     wchar_t package[PACKAGE_FULL_NAME_MAX_LENGTH + 1], script[512];
     BOOL in_job = FALSE;
@@ -277,28 +307,16 @@ DWORD ClaudeMSIXLaunch(const wchar_t *image, unsigned proxy_port) {
     // through the command line, as the Windows Process API launch probe did.
     if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &startup, &app))
         return 0x81050000 | (GetLastError() & 0xffff);
-    // The guardian owns the Job handle and performs the final verification
-    // while the application is still suspended. Only identifiers cross back.
+    // Keep the original handles open for the guardian to duplicate. Reopening
+    // the AppX process by PID can be denied across the session account boundary.
     DWORD result = 0x81060000;
     if (app.dwProcessId < 0x80000000 && ClaudeMSIXMatches(app.hProcess, image, package, ((TOKEN_USER *)data)->User.Sid)) {
-        FILETIME created, exited, kernel, user;
-        HANDLE handoff = CreateFileW(L"claude-suspended.txt", GENERIC_WRITE, 0, NULL,
-                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         result = 0x81080000;
-        if (handoff != INVALID_HANDLE_VALUE) {
-            if (GetProcessTimes(app.hProcess, &created, &exited, &kernel, &user)) {
-                char record[96];
-                ULONGLONG born = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
-                int length_bytes = sprintf_s(record, sizeof(record), "%lu %lu %llu\n", app.dwProcessId, app.dwThreadId, born);
-                DWORD written;
-                if (length_bytes > 0 && WriteFile(handoff, record, (DWORD)length_bytes, &written, NULL) &&
-                    written == (DWORD)length_bytes)
-                    result = app.dwProcessId;
-            }
-            CloseHandle(handoff);
-        }
+        if (write_suspended_process(&app, ((TOKEN_USER *)data)->User.Sid) &&
+            WaitForSingleObject(app.hProcess, INFINITE) == WAIT_OBJECT_0)
+            result = ERROR_SUCCESS;
     }
-    if (result != app.dwProcessId) {
+    if (result) {
         TerminateProcess(app.hProcess, 1);
         WaitForSingleObject(app.hProcess, 3000);
     }

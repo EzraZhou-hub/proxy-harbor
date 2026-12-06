@@ -65,6 +65,10 @@ export function StartManagedApplication(id: string): $CancellablePromise<domain$
     return $Call.ByID(1302663074, id);
 }
 
+export function StartManagedApplicationWithGateway(id: string): $CancellablePromise<domain$0.ManagedSession> {
+    return $Call.ByID(146670464, id);
+}
+
 export function StartProtection(): $CancellablePromise<void> {
     return $Call.ByID(3694797728);
 }
