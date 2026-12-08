@@ -37,7 +37,8 @@ func requireContains(t *testing.T, source, needle, why string) {
 func TestGuardianCoversComponentImages(t *testing.T) {
 	guardian := nativeSource(t, "guardian.c")
 	for _, needle := range []string{
-		"MAX_COMPONENTS 32",
+		"MAX_COMPONENTS 128",
+		"image_rule_key",
 		"component_app_ids",
 		"filter_app_id",
 		"scan_components",

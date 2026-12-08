@@ -38,7 +38,7 @@ static CLAUDE_TAKEOVER takeover;
 // root, scoped to image + session SID. Slots in the filter-key space
 // start at image_count, so component filters never collide with the
 // root image, the emergency set or the proxy-owner filters.
-#define MAX_COMPONENTS 32
+#define MAX_COMPONENTS 128
 #define DEFAULT_PROXY_PORT 10808
 // A probe opens a brand-new tunnel through the local proxy, so it measures the
 // worst case: proxy CONNECT, a fresh outbound connection to the node, name
@@ -70,7 +70,7 @@ static DWORD parent_pid, child_pid, error_code;
 static ULONGLONG parent_created;
 static HANDLE engine, parent, job, lock_file, proxy_process, tun_process, proxy_job;
 static FWP_BYTE_BLOB *app_ids[MAX_IMAGES];
-static UINT64 filter_ids[MAX_IMAGES * MAX_SESSION_RULES];
+static UINT64 filter_ids[(MAX_IMAGES + MAX_COMPONENTS) * MAX_SESSION_RULES];
 static unsigned installed;
 static FWP_BYTE_BLOB *component_app_ids[MAX_COMPONENTS];
 static wchar_t component_paths[MAX_COMPONENTS][1024];
@@ -398,6 +398,11 @@ static GUID key_for(unsigned image, unsigned rule) {
     key.Data1 ^= 0x50480000u + image * 16u + rule;
     return key;
 }
+static GUID image_rule_key(unsigned slot, unsigned rule) {
+    // Slot MAX_IMAGES has always belonged to the proxy owner. Keep existing
+    // image keys below it unchanged so older journals remain recoverable.
+    return key_for(slot + (slot >= MAX_IMAGES), rule);
+}
 static unsigned rule_limit(void) {
     return isolated ? MAX_SESSION_RULES : 8;
 }
@@ -437,7 +442,7 @@ static void make_filter(unsigned image, unsigned rule, FWPM_FILTER0 *filter,
                         FWPM_FILTER_CONDITION0 conditions[MAX_CONDITIONS]) {
     ZeroMemory(filter, sizeof(*filter));
     ZeroMemory(conditions, MAX_CONDITIONS * sizeof(*conditions));
-    filter->filterKey = key_for(image, rule);
+    filter->filterKey = image_rule_key(image, rule);
     filter->subLayerKey = session_id;
     filter->layerKey = (rule == 3 || rule == 5 || rule == 7)
                            ? FWPM_LAYER_ALE_AUTH_CONNECT_V6
@@ -887,7 +892,7 @@ static DWORD remove_owned(void) {
     unsigned count = 0;
     for (unsigned i = 0; !e && i < image_count; ++i)
         for (unsigned r = 0; !e && r < rule_limit(); ++r) {
-            GUID key = key_for(i, r);
+            GUID key = image_rule_key(i, r);
             FWPM_FILTER0 *f = NULL;
             e = FwpmFilterGetByKey0(engine, &key, &f);
             if (e == FWP_E_FILTER_NOT_FOUND) {
@@ -907,7 +912,7 @@ static DWORD remove_owned(void) {
     for (unsigned i = 0; !e && i < component_count; ++i) {
         unsigned slot = image_count + i;
         for (unsigned r = 0; !e && r < rule_limit(); ++r) {
-            GUID key = key_for(slot, r);
+            GUID key = image_rule_key(slot, r);
             FWPM_FILTER0 *f = NULL;
             e = FwpmFilterGetByKey0(engine, &key, &f);
             if (e == FWP_E_FILTER_NOT_FOUND) {
@@ -2183,7 +2188,7 @@ static DWORD stop_proxy(void) {
 static BOOL verify_binding(BOOL require_filter_ids) {
     for (unsigned i = 0; i < image_count; ++i)
         for (unsigned r = 0; r < BASE_RULES; ++r) {
-            GUID key = key_for(i, r);
+            GUID key = image_rule_key(i, r);
             FWPM_FILTER0 *f = NULL;
             if (FwpmFilterGetByKey0(engine, &key, &f))
                 return FALSE;
@@ -2196,7 +2201,7 @@ static BOOL verify_binding(BOOL require_filter_ids) {
     for (unsigned i = 0; i < component_count; ++i) {
         unsigned slot = image_count + i;
         for (unsigned r = 0; r < BASE_RULES; ++r) {
-            GUID key = key_for(slot, r);
+            GUID key = image_rule_key(slot, r);
             FWPM_FILTER0 *f = NULL;
             if (FwpmFilterGetByKey0(engine, &key, &f))
                 return FALSE;
@@ -2670,7 +2675,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!e)
             for (unsigned i = 0; i < image_count + component_count; ++i)
                 for (unsigned r = 0; r < rule_limit(); ++r) {
-                    GUID key = key_for(i, r);
+                    GUID key = image_rule_key(i, r);
                     FWPM_FILTER0 *f = NULL;
                     DWORD found = FwpmFilterGetByKey0(read_engine, &key, &f);
                     if (!found) {
@@ -2746,7 +2751,7 @@ int wmain(int argc, wchar_t **argv) {
         }
         for (unsigned i = 0; i < image_count + component_count; ++i)
             for (unsigned r = 0; r < rule_limit(); ++r) {
-                GUID key = key_for(i, r);
+                GUID key = image_rule_key(i, r);
                 FWPM_FILTER0 *f = NULL;
                 DWORD found = FwpmFilterGetByKey0(engine, &key, &f);
                 if (!found) {
@@ -3046,7 +3051,8 @@ int wmain(int argc, wchar_t **argv) {
             DWORD coverage = scan_components();
             if (coverage) {
                 error_code = coverage;
-                reason = "component_coverage_failed";
+                reason = coverage == ERROR_MORE_DATA && component_count == MAX_COMPONENTS
+                             ? "component_limit_reached" : "component_coverage_failed";
                 break;
             }
             component_scan_due = now + 2000;

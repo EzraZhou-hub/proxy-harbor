@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { isolatedData, startBackend } from './backend-host'
 
@@ -52,14 +52,6 @@ test('real backend: configuration persists, diagnostics stay unverified, no prot
  const scratch = resolve(process.cwd(), '../../../.local')
  mkdirSync(scratch, { recursive: true })
  await page.screenshot({ path: resolve(scratch, 'preview-overview.png'), fullPage: true })
- // Rasterize our code-native SVG mark for Windows resource generation.
- const png = await page.evaluate(async () => {
-  const image = new Image(); image.src = '/harbor.svg'; await image.decode()
-  const canvas = document.createElement('canvas'); canvas.width = 256; canvas.height = 256
-  canvas.getContext('2d')!.drawImage(image, 0, 0, 256, 256)
-  return canvas.toDataURL('image/png').split(',')[1]!
- })
- writeFileSync(resolve(process.cwd(), '../build/appicon.png'), Buffer.from(png, 'base64'))
 
  await page.getByRole('button', { name: /^代理配置/ }).click()
  for (const protocol of ['HTTP', 'HTTPS', 'SOCKS5']) {

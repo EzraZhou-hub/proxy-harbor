@@ -6,11 +6,11 @@
   "quarantined": false,
   "scope": "Windows x64 PH8 current-user Claude takeover through existing v2rayN HTTP and TUN, image plus SID WFP rules. PH6 dedicated HTTPS and legacy session recovery retained. Claude runtime acceptance is pending.",
   "evidenceBundle": "",
-  "guardianSha256": "10bb5650b194a1d78b64cd87d91b39daf6189383d68431e0dff46fa4ae0660f9",
+  "guardianSha256": "177b67a84a8d2ba063c51a2e547c14a09ba95c6ea5a775b9df46e4993720feed",
   "sourceHashes": [
     {
       "path": "native/session/guardian.c",
-      "sha256": "953a66d8b811c24c6ae5da02d93f63b7819ba85a2469a03b7cd3df0fd65670b4"
+      "sha256": "b20b9b7e61bd57bc9e06e89cd509e7f6b81789b1043e521b907e0093c467c091"
     },
     {
       "path": "native/session/account.c",
@@ -38,7 +38,7 @@
     },
     {
       "path": "native/session/claude_msix.c",
-      "sha256": "a0acc5438e673404ab95a67c5c03c9fe404b78d9e584b083358dc138637cf8c4"
+      "sha256": "bc4e6767f40fe033efc732264927854d0dae0cf0042ca4a246f548f8b503b6cb"
     },
     {
       "path": "native/session/claude_msix.h",
@@ -61,6 +61,6 @@
       "sha256": "c496f7ec7775b3f06647f61be484a096bafe1796c15f2558df26e25f3d8dfe11"
     }
   ],
-  "verification": "windows_x64_compiled_and_offline_policy_checks; claude_runtime_pending",
+  "verification": "windows_x64_compiled_and_offline_component_key_checks; claude_runtime_pending",
   "releaseEvidence": "docs/release-1.4.0-prep.md"
 }

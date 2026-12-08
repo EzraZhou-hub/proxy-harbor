@@ -482,6 +482,7 @@ var reasonText = map[string]string{
 	"desktop_exited":                     "桌面管理程序退出，守护程序已结束本次应用。",
 	"unlisted_component":                 "检测到不属于本次会话账户的子进程或组件数量超出上限，本次应用已结束。",
 	"component_check_failed":             "Windows 未能核对受管进程，本次应用已结束。详情见会话目录中的 component-check.json。",
+	"component_limit_reached":            "本次会话的子进程镜像路径已达到上限，已结束保护会话。",
 	"guardian_unavailable":               "守护程序失联；请显式恢复并核对残留限制。不要把此状态视作仍在保护。",
 	"termination_not_confirmed":          "无法确认所有受管进程已退出，保留网络限制，需要恢复处理。",
 	"recovered":                          "已核对并清理本次会话拥有的限制。",
