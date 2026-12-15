@@ -4,13 +4,13 @@
   "claudeDesktop": true,
   "claudeTakeover": true,
   "quarantined": false,
-  "scope": "Windows x64 PH8 current-user Claude takeover through existing v2rayN HTTP and TUN, image plus SID WFP rules. PH6 dedicated HTTPS and legacy session recovery retained. Claude runtime acceptance is pending.",
+  "scope": "Windows x64 PH8 current-user Claude takeover through existing v2rayN HTTP and TUN, image plus SID WFP rules. CoworkVMService is checked only during shutdown. PH6 dedicated HTTPS and legacy session recovery retained. Claude runtime acceptance is pending.",
   "evidenceBundle": "",
-  "guardianSha256": "177b67a84a8d2ba063c51a2e547c14a09ba95c6ea5a775b9df46e4993720feed",
+  "guardianSha256": "262267e41a7f7b0abff9120f71a53e11e926cd9a90882c02b1e8506d02c0d40e",
   "sourceHashes": [
     {
       "path": "native/session/guardian.c",
-      "sha256": "b20b9b7e61bd57bc9e06e89cd509e7f6b81789b1043e521b907e0093c467c091"
+      "sha256": "5347d86e7ef98801cad9c715146cc82390ef4c71cf9c635ff69b655d87848849"
     },
     {
       "path": "native/session/account.c",
@@ -38,19 +38,19 @@
     },
     {
       "path": "native/session/claude_msix.c",
-      "sha256": "bc4e6767f40fe033efc732264927854d0dae0cf0042ca4a246f548f8b503b6cb"
+      "sha256": "81af664e5d269d54da377af2cf4e581c96a70cfe6de3b740d91fb8e3ddc68006"
     },
     {
       "path": "native/session/claude_msix.h",
-      "sha256": "9e1f004017146959eb9513aeab54aaf1e73e7db84d590fa19f85c3bbe5b54b6e"
+      "sha256": "90e5d27a9f4692f809360263eb5acc5d6257786811fb94a1d9365d88d0c66480"
     },
     {
       "path": "native/session/claude_takeover.c",
-      "sha256": "bc7ef8af26dae075c5d31604fb36d983dde257342fd534e8a377f993153751cd"
+      "sha256": "5eed694a2c1a714aa63655dd481dd06820b6ac3366a359fefd5247eb24d3f614"
     },
     {
       "path": "native/session/claude_takeover.h",
-      "sha256": "4c55882883874404afe85baf7073d7aa7c40fee70f427e8180d4e762d7a38cba"
+      "sha256": "fc4b056212343dad400666fb37ad3f42e816677ae65107f27efee287e1fca517"
     },
     {
       "path": "native/session/inventory.c",
@@ -59,8 +59,12 @@
     {
       "path": "scripts/build-guardian.ps1",
       "sha256": "c496f7ec7775b3f06647f61be484a096bafe1796c15f2558df26e25f3d8dfe11"
+    },
+    {
+      "path": "native/session/cowork.h",
+      "sha256": "a7267987b93749da34018e1ddfdc0d9c40fd1c6470b0f51a6f70c0a07374db29"
     }
   ],
-  "verification": "windows_x64_compiled_and_offline_component_key_checks; claude_runtime_pending",
-  "releaseEvidence": "docs/release-1.4.0-prep.md"
+  "verification": "windows_x64_compiled_exit_only_live_cowork_file_id_readonly_mock_stop_and_residual_filter_structure_dual_endpoint_fixture; service_stop_claude_restart_and_wfp_runtime_pending",
+  "releaseEvidence": "docs/current-requirements.md"
 }

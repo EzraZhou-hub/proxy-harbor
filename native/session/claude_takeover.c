@@ -113,7 +113,8 @@ static BOOL CALLBACK close_window(HWND window, LPARAM target) {
     return TRUE;
 }
 
-DWORD ClaudeTakeoverFind(CLAUDE_TAKEOVER *state, BOOL restart, BOOL *active) {
+DWORD ClaudeTakeoverFind(CLAUDE_TAKEOVER *state, BOOL restart, BOOL *active,
+                         DWORD (*on_active)(HANDLE)) {
     *active = FALSE;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
@@ -147,6 +148,8 @@ DWORD ClaudeTakeoverFind(CLAUDE_TAKEOVER *state, BOOL restart, BOOL *active) {
                               !_wcsicmp(family, L"Claude_pzs8sxrjxfjjc");
                 if (covered || claude) {
                     *active = TRUE;
+                    if (on_active)
+                        error = on_active(process);
                     DWORD session;
                     if (restart && (!covered || !claude || !ProcessIdToSessionId(pid, &session) ||
                                     session != state->session || count == ARRAYSIZE(targets)))
@@ -196,6 +199,7 @@ BOOL ClaudeTakeoverCovered(CLAUDE_TAKEOVER *state, HANDLE process) {
 typedef struct {
     DWORD pid, thread;
     ULONGLONG created;
+    ULONG_PTR job, job_changed;
 } TAKEOVER_PROCESS;
 
 enum pipe_operation { PIPE_CONNECT, PIPE_READ, PIPE_WRITE };
@@ -260,7 +264,8 @@ static DWORD bind_worker(CLAUDE_TAKEOVER *state, const wchar_t *folder) {
     CloseHandle(file);
     if (!valid)
         return ERROR_INVALID_DATA;
-    HANDLE worker = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+    HANDLE worker = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+                                PROCESS_TERMINATE | PROCESS_DUP_HANDLE, FALSE, pid);
     if (!worker)
         return GetLastError();
     BYTE sid[SECURITY_MAX_SID_SIZE];
@@ -335,15 +340,25 @@ DWORD ClaudeTakeoverPrepare(CLAUDE_TAKEOVER *state, const wchar_t *folder, unsig
     }
     if (error)
         return error;
-    if (!message.pid || !message.thread || !message.created)
+    if (!message.pid || !message.thread || !message.created || !message.job || !message.job_changed)
         return ERROR_INVALID_DATA;
     state->prepare_stage = "verify_root";
     HANDLE app = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
                              FALSE, message.pid);
     HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, message.thread);
+    BOOL member = FALSE;
     if (!app || !thread || GetProcessIdOfThread(thread) != message.pid ||
-        process_birth(app) != message.created || !ClaudeTakeoverCovered(state, app)) {
+        process_birth(app) != message.created || !ClaudeTakeoverCovered(state, app) ||
+        !DuplicateHandle(state->launcher, (HANDLE)message.job, GetCurrentProcess(),
+                         &state->job, JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, FALSE, 0) ||
+        !IsProcessInJob(app, state->job, &member) || !member ||
+        !DuplicateHandle(state->launcher, (HANDLE)message.job_changed, GetCurrentProcess(),
+                         &state->job_changed, SYNCHRONIZE, FALSE, 0)) {
         error = ERROR_INVALID_OWNER;
+        if (state->job) {
+            CloseHandle(state->job);
+            state->job = NULL;
+        }
     } else {
         state->root_pid = message.pid;
         state->root = app;
@@ -371,11 +386,92 @@ DWORD ClaudeTakeoverHealth(CLAUDE_TAKEOVER *state) {
     return GetExitCodeProcess(state->launcher, &error) && error ? error : ERROR_PROCESS_ABORTED;
 }
 
-// Record every descendant image in a bounded log so a later compatibility
-// report can list what Claude started. Blocked identities also replace the
-// single-object record the desktop already knows how to collect.
-static void report_component(const wchar_t *folder, DWORD pid, const wchar_t *path, const char *reason,
-                             BOOL last_block) {
+static BOOL same_user_session(CLAUDE_TAKEOVER *state, HANDLE process) {
+    DWORD session;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    return ProcessIdToSessionId(GetProcessId(process), &session) && session == state->session &&
+           !process_user(process, sid) && EqualSid(sid, state->identity.sid) &&
+           WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+}
+
+typedef union {
+    JOBOBJECT_BASIC_PROCESS_ID_LIST list;
+    ULONG_PTR storage[258];
+} JOB_MEMBERS;
+
+static DWORD job_members(HANDLE job, JOB_MEMBERS *members) {
+    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, members, sizeof(*members), NULL))
+        return GetLastError();
+    if (members->list.NumberOfAssignedProcesses != members->list.NumberOfProcessIdsInList ||
+        members->list.NumberOfProcessIdsInList > 256)
+        return ERROR_MORE_DATA;
+    return ERROR_SUCCESS;
+}
+
+// Only members of the original Job are eligible. A top-level window is a
+// preference among verified candidates, including windows hidden to the tray.
+struct window_rank {
+    DWORD pid;
+    unsigned rank;
+};
+
+static BOOL CALLBACK rank_window(HWND window, LPARAM context) {
+    struct window_rank *match = (void *)context;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == match->pid && !GetWindow(window, GW_OWNER)) {
+        match->rank = IsWindowVisible(window) ? 3 : 2;
+        if (match->rank == 3)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+DWORD ClaudeTakeoverSuccessor(CLAUDE_TAKEOVER *state, HANDLE *successor) {
+    *successor = NULL;
+    JOB_MEMBERS members;
+    DWORD error = job_members(state->job, &members);
+    if (error)
+        return error;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *list = &members.list;
+    unsigned best = 0;
+    BOOL ambiguous = FALSE;
+    for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+        DWORD pid = (DWORD)list->ProcessIdList[i];
+        if (pid == state->root_pid)
+            continue;
+        HANDLE candidate = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+        if (!candidate)
+            continue;
+        BOOL member = FALSE;
+        if (IsProcessInJob(candidate, state->job, &member) && member &&
+            same_user_session(state, candidate) && ClaudeTakeoverCovered(state, candidate)) {
+            struct window_rank match = {pid, 1};
+            EnumWindows(rank_window, (LPARAM)&match);
+            if (match.rank > best) {
+                if (*successor)
+                    CloseHandle(*successor);
+                *successor = candidate;
+                best = match.rank;
+                ambiguous = FALSE;
+                continue;
+            }
+            if (match.rank == best)
+                ambiguous = TRUE;
+        }
+        CloseHandle(candidate);
+    }
+    if (ambiguous) {
+        CloseHandle(*successor);
+        *successor = NULL;
+        return ERROR_MORE_DATA;
+    }
+    return ERROR_SUCCESS;
+}
+
+// Log newly covered images once, without recording command lines or full paths.
+static void report_component(const wchar_t *folder, DWORD pid, const wchar_t *path, DWORD error) {
+    const char *reason = error ? "coverage_failed" : "child_covered";
     const wchar_t *leaf = wcsrchr(path, L'\\');
     leaf = leaf ? leaf + 1 : path;
     char image[128] = {0}, report[256];
@@ -400,7 +496,7 @@ static void report_component(const wchar_t *folder, DWORD pid, const wchar_t *pa
             CloseHandle(log);
         }
     }
-    if (!last_block)
+    if (!error)
         return;
     wchar_t report_path[1200];
     if (swprintf_s(report_path, ARRAYSIZE(report_path), L"%ls\\takeover-component.json", folder) < 0)
@@ -412,6 +508,56 @@ static void report_component(const wchar_t *folder, DWORD pid, const wchar_t *pa
         WriteFile(file, report, (DWORD)length, &written, NULL);
         CloseHandle(file);
     }
+}
+
+// A short-lived helper may already be gone, or its PID may have been reused
+// outside this Job. Check the open handle before using its image for policy.
+DWORD ClaudeTakeoverScan(CLAUDE_TAKEOVER *state, const wchar_t *folder,
+                         DWORD (*cover)(const wchar_t *, BOOL *)) {
+    JOB_MEMBERS members;
+    DWORD error = job_members(state->job, &members);
+    if (error)
+        return error;
+    DWORD first_failure = 0;
+    for (DWORD i = 0; i < members.list.NumberOfProcessIdsInList; ++i) {
+        DWORD pid = (DWORD)members.list.ProcessIdList[i];
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+        if (!process) {
+            DWORD open_error = GetLastError();
+            if (open_error != ERROR_INVALID_PARAMETER && !first_failure)
+                first_failure = open_error;
+            continue;
+        }
+        error = 0;
+        BOOL member = FALSE;
+        wchar_t path[1024];
+        DWORD length = ARRAYSIZE(path);
+        if (!IsProcessInJob(process, state->job, &member))
+            error = GetLastError();
+        else if (member && !same_user_session(state, process))
+            error = ERROR_INVALID_OWNER;
+        else if (member && !QueryFullProcessImageNameW(process, 0, path, &length))
+            error = GetLastError();
+        if (error) {
+            // An exiting console host can deny image queries just before its
+            // handle signals. Never suppress a failure on a live process.
+            if (WaitForSingleObject(process, 50) == WAIT_OBJECT_0)
+                error = 0;
+        } else if (member) {
+            const wchar_t *image = !wcsncmp(path, L"\\\\?\\", 4) ? path + 4 : path;
+            if (_wcsicmp(image, state->image)) {
+                BOOL added = FALSE;
+                error = cover(image, &added);
+                if (error || added)
+                    report_component(folder, pid, image, error);
+            }
+        }
+        CloseHandle(process);
+        // Continue covering other members even if one cannot be verified.
+        if (error && !first_failure)
+            first_failure = error;
+    }
+    return first_failure;
 }
 
 static void report_containment(const wchar_t *folder, BOOL job, DWORD error) {
@@ -432,106 +578,55 @@ static void report_containment(const wchar_t *folder, BOOL job, DWORD error) {
     CloseHandle(file);
 }
 
-// Fallback when a job cannot be created or assigned: stop the root and the
-// descendants still linked to it through their recorded parent process id.
-static void terminate_tree(HANDLE root) {
-    DWORD known[256] = {0};
-    unsigned count = 1;
-    known[0] = GetProcessId(root);
-    TerminateProcess(root, 1);
-    WaitForSingleObject(root, 2000);
-    for (int pass = 0; pass < 4 && count < ARRAYSIZE(known); ++pass) {
-        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snapshot == INVALID_HANDLE_VALUE)
-            return;
-        PROCESSENTRY32W entry = {0};
-        entry.dwSize = sizeof(entry);
-        unsigned before = count;
-        for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
-            BOOL related = FALSE, listed = FALSE;
-            for (unsigned i = 0; i < count; ++i) {
-                if (known[i] == entry.th32ParentProcessID)
-                    related = TRUE;
-                if (known[i] == entry.th32ProcessID)
-                    listed = TRUE;
-            }
-            if (!related || listed)
-                continue;
-            if (count == ARRAYSIZE(known))
-                break;
-            known[count++] = entry.th32ProcessID;
-            HANDLE child = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, entry.th32ProcessID);
-            if (child) {
-                TerminateProcess(child, 1);
-                WaitForSingleObject(child, 1000);
-                CloseHandle(child);
-            }
-        }
-        CloseHandle(snapshot);
-        if (count == before)
-            break;
-    }
+static DWORD stop_job(HANDLE job) {
+    ULONGLONG deadline = GetTickCount64() + 3000;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    if (!TerminateJobObject(job, 1))
+        return GetLastError();
+    do {
+        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                       &info, sizeof(info), NULL))
+            return GetLastError();
+        if (!info.ActiveProcesses)
+            return ERROR_SUCCESS;
+        Sleep(25);
+    } while (GetTickCount64() < deadline);
+    return ERROR_TIMEOUT;
 }
 
-#define SEEN_SLOTS 256
-
-// Record newly observed descendants for compatibility reports. This replaces
-// the per-creation debug events; short-lived helpers can be missed by the
-// two-second sampling window.
-static void scan_components(HANDLE job, CLAUDE_TAKEOVER *state, const wchar_t *folder,
-                            DWORD *seen, unsigned *next) {
-    ULONG_PTR storage[516];
-    JOBOBJECT_BASIC_PROCESS_ID_LIST *list = (void *)storage;
-    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, list,
-                                   sizeof(storage), NULL) ||
-        list->NumberOfAssignedProcesses != list->NumberOfProcessIdsInList)
-        return;
-    for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
-        DWORD pid = (DWORD)list->ProcessIdList[i];
-        BOOL known = FALSE;
-        for (unsigned j = 0; j < SEEN_SLOTS && !known; ++j)
-            known = seen[j] == pid;
-        if (known)
-            continue;
-        seen[*next] = pid;
-        *next = (*next + 1) % SEEN_SLOTS;
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!process)
-            continue;
-        wchar_t path[1024] = {0};
-        DWORD length = ARRAYSIZE(path);
-        if (QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, path, &length) &&
-            _wcsicmp(path, state->identity.image))
-            report_component(folder, pid, path, "child_admitted", FALSE);
-        CloseHandle(process);
+// Attach before assigning the suspended root. The port is only a wake-up
+// hint: notifications may be dropped, so the guardian also scans on a timer.
+static HANDLE watch_job(HANDLE job) {
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (!port)
+        return NULL;
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT association = {job, port};
+    if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation,
+                                 &association, sizeof(association))) {
+        CloseHandle(port);
+        return NULL;
     }
+    return port;
 }
 
-static DWORD supervise_processes(CLAUDE_TAKEOVER *state, HANDLE pipe, HANDLE root,
-                                 HANDLE job, const wchar_t *folder) {
-    DWORD seen[SEEN_SLOTS] = {0};
-    unsigned next = 0;
-    ULONGLONG next_scan = 0;
-    DWORD result = ERROR_BROKEN_PIPE;
-    for (;;) {
-        if (!PeekNamedPipe(pipe, NULL, 0, NULL, NULL, NULL))
-            break;
-        DWORD wait = WaitForSingleObject(root, 200);
-        if (wait == WAIT_OBJECT_0) {
-            result = ERROR_SUCCESS;
-            break;
+// The worker stays alive across root changes. Only the guardian pipe controls
+// shutdown. Never wait for a child to be approved, or act on a queued PID.
+static void supervise_processes(HANDLE pipe, HANDLE port, HANDLE changed) {
+    while (PeekNamedPipe(pipe, NULL, 0, NULL, NULL, NULL)) {
+        if (!port) {
+            Sleep(100);
+            continue;
         }
-        if (wait == WAIT_FAILED) {
-            result = GetLastError();
-            break;
-        }
-        ULONGLONG now = GetTickCount64();
-        if (job && now >= next_scan) {
-            scan_components(job, state, folder, seen, &next);
-            next_scan = now + 2000;
+        DWORD message;
+        ULONG_PTR key;
+        OVERLAPPED *payload;
+        if (GetQueuedCompletionStatus(port, &message, &key, &payload, 100)) {
+            if (message == JOB_OBJECT_MSG_NEW_PROCESS)
+                SetEvent(changed);
+        } else if (GetLastError() != WAIT_TIMEOUT) {
+            port = NULL; // Periodic scans still run if notification delivery fails.
         }
     }
-    return result;
 }
 
 DWORD ClaudeTakeoverWorker(CLAUDE_TAKEOVER *state, const wchar_t *folder, DWORD desktop_parent, unsigned proxy_port) {
@@ -572,6 +667,7 @@ DWORD ClaudeTakeoverWorker(CLAUDE_TAKEOVER *state, const wchar_t *folder, DWORD 
     DWORD error = ClaudeTakeoverRead(state, journal);
     PROCESS_INFORMATION app = {0};
     HANDLE job = NULL;
+    HANDLE changed = NULL, port = NULL;
     if (error || !EqualSid(sid, state->identity.sid)) {
         if (!error)
             error = ERROR_INVALID_OWNER;
@@ -597,57 +693,78 @@ DWORD ClaudeTakeoverWorker(CLAUDE_TAKEOVER *state, const wchar_t *folder, DWORD 
     }
     STARTUPINFOW startup = {0};
     startup.cb = sizeof(startup);
-    // Start without a debugger so Code mode commands run natively. The job
-    // provides tree containment and kill-on-close; the client image itself is
-    // still bound to the explicit proxy by the guardian's WFP rules.
-    if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, local, &startup, &app)) {
+    changed = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!changed || !CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_SUSPENDED,
+                                  NULL, local, &startup, &app)) {
         error = GetLastError();
         goto done;
     }
     if (!ClaudeTakeoverCovered(state, app.hProcess))
         goto done;
     job = CreateJobObjectW(NULL, NULL);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-            !AssignProcessToJobObject(job, app.hProcess)) {
-            DWORD reason = GetLastError();
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job)
+        port = watch_job(job);
+    if (!job ||
+        !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job, app.hProcess)) {
+        error = GetLastError();
+        report_containment(folder, FALSE, error);
+        if (job)
             CloseHandle(job);
-            job = NULL;
-            report_containment(folder, FALSE, reason);
-        } else {
-            report_containment(folder, TRUE, 0);
-        }
-    } else {
-        report_containment(folder, FALSE, GetLastError());
+        job = NULL;
+        goto done;
     }
-    TAKEOVER_PROCESS message = {app.dwProcessId, app.dwThreadId, process_birth(app.hProcess)};
+    report_containment(folder, TRUE, 0);
+    TAKEOVER_PROCESS message = {app.dwProcessId, app.dwThreadId, process_birth(app.hProcess),
+                                (ULONG_PTR)job, (ULONG_PTR)changed};
     BYTE go = 0;
     error = ERROR_PROCESS_ABORTED;
     if (message.created && WriteFile(pipe, &message, sizeof(message), &transferred, NULL) &&
         transferred == sizeof(message) && ReadFile(pipe, &go, sizeof(go), &transferred, NULL) &&
         transferred == sizeof(go) && go == 1 && ResumeThread(app.hThread) == 1 &&
-        WriteFile(pipe, &go, sizeof(go), &transferred, NULL) && transferred == sizeof(go))
-        error = supervise_processes(state, pipe, app.hProcess, job, folder);
+        WriteFile(pipe, &go, sizeof(go), &transferred, NULL) && transferred == sizeof(go)) {
+        supervise_processes(pipe, port, changed);
+        error = ERROR_SUCCESS;
+    }
 done:
+    if (changed)
+        CloseHandle(changed);
+    if (port)
+        CloseHandle(port);
+    if (job) {
+        DWORD stop_error = stop_job(job);
+        if (stop_error)
+            error = stop_error;
+        CloseHandle(job);
+    }
     if (app.hProcess) {
-        if (error) {
-            if (job)
-                TerminateJobObject(job, 1);
-            else
-                terminate_tree(app.hProcess);
-        }
+        if (error && !job)
+            TerminateProcess(app.hProcess, 1);
         CloseHandle(app.hProcess);
         CloseHandle(app.hThread);
     }
-    if (job)
-        CloseHandle(job);
     CloseHandle(pipe);
     return error;
 }
 
+DWORD ClaudeTakeoverStop(CLAUDE_TAKEOVER *state) {
+    if (state->pipe && state->pipe != INVALID_HANDLE_VALUE)
+        CloseHandle(state->pipe);
+    state->pipe = NULL;
+    DWORD wait = WaitForSingleObject(state->launcher, 4000);
+    if (wait != WAIT_OBJECT_0)
+        return wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+    DWORD error;
+    return GetExitCodeProcess(state->launcher, &error) ? error : GetLastError();
+}
+
 void ClaudeTakeoverRelease(CLAUDE_TAKEOVER *state) {
+    if (state->job_changed) {
+        CloseHandle(state->job_changed);
+        state->job_changed = NULL;
+    }
     if (state->pipe && state->pipe != INVALID_HANDLE_VALUE)
         CloseHandle(state->pipe);
     state->pipe = NULL;
@@ -658,6 +775,11 @@ void ClaudeTakeoverRelease(CLAUDE_TAKEOVER *state) {
         }
         CloseHandle(state->launcher);
         state->launcher = NULL;
+    }
+    if (state->job) {
+        TerminateJobObject(state->job, 1);
+        CloseHandle(state->job);
+        state->job = NULL;
     }
     if (state->root) {
         WaitForSingleObject(state->root, 3000);

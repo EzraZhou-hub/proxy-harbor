@@ -76,6 +76,7 @@ export interface ManagedSession {
     "exitFailures": number;
     "exitFailureLimit": number;
     "exitStopCause": string;
+    "coworkStopError": number;
     "tunIndex": number;
     "updatedAt": string;
     "blockedAt": string;

@@ -82,7 +82,7 @@ static BOOL image_file_id(const wchar_t *path, FILE_ID_INFO *id) {
     return ok;
 }
 
-static BOOL same_installed_image(const wchar_t *actual, const wchar_t *expected) {
+BOOL ClaudeMSIXSameInstalledImage(const wchar_t *actual, const wchar_t *expected) {
     // AppX can expose the package through links to another installation volume.
     FILE_ID_INFO a, b;
     return !_wcsicmp(actual, expected) ||
@@ -96,7 +96,7 @@ BOOL ClaudeMSIXMatches(HANDLE process, const wchar_t *image, const wchar_t *pack
     DWORD path_length = ARRAYSIZE(actual_image);
     UINT32 package_length = ARRAYSIZE(actual_package);
     if (!QueryFullProcessImageNameW(process, 0, actual_image, &path_length) ||
-        !same_installed_image(actual_image, image) ||
+        !ClaudeMSIXSameInstalledImage(actual_image, image) ||
         GetPackageFullName(process, &package_length, actual_package) != ERROR_SUCCESS ||
         _wcsicmp(actual_package, package))
         return FALSE;

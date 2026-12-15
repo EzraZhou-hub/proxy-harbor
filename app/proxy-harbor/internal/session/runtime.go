@@ -58,7 +58,7 @@ func (r *Runtime) selectSession() {
 		state := readSessionState(dir)
 		rank := 0
 		switch state.State {
-		case "monitoring", "preparing", "blocking":
+		case "monitoring", "preparing", "blocking", "holding":
 			rank = 2
 		case "cleanup_required":
 			rank = 1
@@ -114,7 +114,7 @@ func readSessionState(dir string) domain.ManagedSession {
 		return domain.ManagedSession{State: "cleanup_required", Reason: "invalid_status"}
 	}
 	switch s.State {
-	case "monitoring", "blocking", "preparing":
+	case "monitoring", "blocking", "preparing", "holding":
 		updated, err := time.Parse(time.RFC3339, s.UpdatedAt)
 		alive := processMatches(s.GuardianPID, s.GuardianCreated)
 		if s.State == "preparing" && s.GuardianPID == 0 && s.GuardianCreated == 0 {
@@ -172,16 +172,25 @@ func (r *Runtime) statusLocked() domain.ManagedSession {
 	}
 	if s.Reason == "exit_unverified" {
 		switch s.ExitStopCause {
+		case "both_endpoints_failed":
+			s.Detail = "两个出口检测站点均失败，已触发断网并结束本次受管进程树。"
 		case "consecutive_failures":
 			s.Detail = "连续三轮无法核对代理出口，已触发断开。"
 		case "verification_expired":
 			s.Detail = "距上次成功核验已满 60 秒，已触发断开。"
 		}
 	}
-	if s.State == "blocking" {
+	if s.State == "holding" {
+		if message := holdingReasonText[s.Reason]; message != "" {
+			s.Detail = message
+		}
+	} else if s.State == "blocking" {
 		s.Detail = "正在阻断并结束本次应用，等待进程退出确认。"
 	} else if s.State == "cleanup_required" && s.Detail == "" {
 		s.Detail = "无法确认会话已清理，请核对并恢复。"
+	}
+	if s.CoworkStopError != 0 && (s.State == "stopped" || s.State == "cleanup_required" || s.State == "failed") {
+		s.Detail += fmt.Sprintf(" 未确认 Cowork 服务已退出（错误 %d），请查看 cowork-service.json。", s.CoworkStopError)
 	}
 	if !s.Available {
 		s.Detail = "缺少匹配的守护程序，请核对桌面构建。"
@@ -305,7 +314,7 @@ func (r *Runtime) start(id, executable string, endpoint ProxyEndpoint, gateway *
 	if gateway == nil && !endpoint.valid() {
 		return s, errors.New("需要独立确认的代理出口 IPv4 和当前代理进程身份")
 	}
-	if s.State == "monitoring" || s.State == "preparing" || s.State == "blocking" || s.State == "cleanup_required" {
+	if s.State == "monitoring" || s.State == "preparing" || s.State == "blocking" || s.State == "holding" || s.State == "cleanup_required" {
 		return s, errors.New("请先结束或恢复当前会话")
 	}
 	var images []string
@@ -424,7 +433,7 @@ func (r *Runtime) Stop() (domain.ManagedSession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.statusLocked()
-	if s.State != "monitoring" && s.State != "preparing" && s.State != "blocking" {
+	if s.State != "monitoring" && s.State != "preparing" && s.State != "blocking" && s.State != "holding" {
 		return s, errors.New("当前没有正在运行的受管会话")
 	}
 	err := os.WriteFile(filepath.Join(r.current, "stop"), []byte("stop\n"), 0600)
@@ -446,7 +455,31 @@ func (r *Runtime) Recover() (domain.ManagedSession, error) {
 	return s, r.invoke("recover", r.current)
 }
 
+var holdingReasonText = map[string]string{
+	"cowork_identity_failed":          "无法确认 Cowork 服务身份或网络限制。已保留阻断，正在重新核对。",
+	"takeover_rechecking":             "正在阻断 Claude 的连接并复查本次会话。",
+	"takeover_resume_not_found":       "原 Claude 进程已退出。守护仍在运行，正在等待可确认属于本次会话的进程。",
+	"takeover_resume_identity_failed": "无法确认新进程属于原会话。阻断保留，守护会继续复查。",
+	"takeover_resume_policy_failed":   "连接限制核验失败。阻断保留，守护会继续复查。",
+	"takeover_resume_exit_unverified": "正在等待最新的固定出口核验结果。通过后自动恢复联网。",
+	"exit_monitor_unavailable":        "出口检测线程已停止。阻断保留，守护正在重启检测。",
+	"exit_mismatch":                   "代理出口与固定 IP 不符。阻断保留，守护会继续复查。",
+	"exit_unverified":                 "代理出口未通过核验。阻断保留，守护会继续复查。",
+	"proxy_unavailable":               "等待原代理入口恢复。守护会重新核对 v2rayN 内核身份、端口和固定出口。",
+	"tun_route_changed":               "无法核对会话的 TUN 路由。阻断保留，守护会继续复查。",
+	"tun_process_exited":              "会话的 TUN 内核已退出。阻断保留，守护会继续复查。",
+	"dns_guard_failed":                "无法核对 DNS 限制。连接阻断保留，守护会继续复查。",
+	"component_check_failed":          "无法核对会话进程监管。阻断保留，守护会继续复查。",
+	"blocking_not_confirmed":          "完整阻断尚未确认。守护仍在运行并重新尝试安装规则。",
+	"policy_changed":                  "连接限制发生变化，守护正在阻断并复查规则。",
+	"monitor_unavailable":             "无法读取连接阻断记录。阻断保留，守护会继续复查。",
+	"component_coverage_failed":       "部分子进程的网络限制尚未确认。已保留现有规则，守护程序会继续核验。",
+	"component_limit_reached":         "受管组件数量已达到上限，新增程序可能未受限制。已保留现有规则，守护程序会继续复查。",
+}
+
 var reasonText = map[string]string{
+	"cowork_identity_failed":             "上次启动被旧版 Cowork 检查取消。当前版本仅在结束保护时处理 Cowork，可以重新接管 Claude。",
+	"cowork_stop_pending":                "未能确认 Cowork 服务和进程已退出。已保留网络限制，请关闭相关任务后点击「核对并恢复限制」。",
 	"dns_guard_failed":                   "系统 DNS 临时限制或恢复监督失效，正在结束受管应用并恢复 DNS。",
 	"dns_restore_pending":                "尚未确认受管进程全部结束或 DNS 规则清理成功；保留限制，请执行恢复。",
 	"package_cleanup_pending":            "Windows 尚未确认临时 Claude 注册已移除。保护规则继续生效，可执行恢复。",
@@ -476,7 +509,10 @@ var reasonText = map[string]string{
 	"taking_over":                        "网络限制已安装，正在退出并重新打开 Claude。",
 	"takeover_launch_failed":             "无法用当前 Windows 用户启动受保护的 Claude。请普通权限打开 Proxy Harbor 后重试。",
 	"takeover_restart_failed":            "无法确认已有 Claude 已退出。请保存工作并从托盘完全退出 Claude 后重试。",
-	"takeover_application_still_running": "当前账户仍有 Claude 进程，保护规则已保留。请完全退出 Claude 后执行恢复。",
+	"takeover_application_still_running": "检测到 Claude 仍在运行，已保留阻断。请从系统托盘完全退出 Claude，点击「核对并恢复限制」，再从 Proxy Harbor 重新打开。",
+	"takeover_exit_unconfirmed":          "无法确认 Claude 及其相关进程已全部退出，已保留现有网络限制。请从系统托盘完全退出 Claude，点击「核对并恢复限制」，再从 Proxy Harbor 重新打开。",
+	"takeover_exit_requires_recovery":    "Claude 主进程已退出，网络阻断仍然保留。请确认 Claude 已从系统托盘完全退出，然后点击「核对并恢复限制」，再从 Proxy Harbor 重新打开。",
+	"takeover_recovery_waiting":          "仍检测到 Claude，或无法确认它已完全退出。请从系统托盘完全退出 Claude，再点击「核对并恢复限制」。",
 	"user_stopped":                       "本次应用已关闭，会话规则已清理。",
 	"application_exited":                 "本次应用已经退出，会话规则已清理。",
 	"desktop_exited":                     "桌面管理程序退出，守护程序已结束本次应用。",

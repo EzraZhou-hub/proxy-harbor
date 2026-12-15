@@ -137,9 +137,17 @@ func (r *resident) requestQuit() {
 			SetMessage("当前有受保护的会话正在运行。退出程序后，守护程序会结束该会话并清理网络限制。\n\n只想关闭窗口时，请点击窗口右上角的关闭按钮：窗口会收起到托盘，保护继续运行。\n\n仍要退出吗？").
 			AddButtons([]*application.Button{
 				{Label: "继续保护", IsCancel: true, IsDefault: true},
-				{Label: "结束会话并退出", Callback: r.quit},
+				{Label: "结束会话并退出", Callback: r.stopAndQuit},
 			}).
 			Show()
+		return
+	}
+	r.quit()
+}
+
+func (r *resident) stopAndQuit() {
+	if _, err := r.managed.Stop(); err != nil && activeSession(r.managed.Refresh()) {
+		r.app.Dialog.Error().SetTitle("无法结束保护会话").SetMessage(err.Error()).Show()
 		return
 	}
 	r.quit()
@@ -172,7 +180,7 @@ func (r *resident) setLogin(checked bool) {
 
 func activeSession(status domain.ManagedSession) bool {
 	switch status.State {
-	case "monitoring", "preparing", "blocking":
+	case "monitoring", "preparing", "blocking", "holding":
 		return true
 	}
 	return false
@@ -192,6 +200,12 @@ func badgeOf(status domain.ManagedSession) string {
 		return "正在准备保护"
 	case "blocking":
 		return "正在阻断并结束"
+	case "holding":
+		switch status.Reason {
+		case "blocking_not_confirmed", "component_coverage_failed", "component_limit_reached":
+			return "正在核对阻断规则"
+		}
+		return "会话保持阻断"
 	case "cleanup_required":
 		return "需要恢复"
 	case "failed":

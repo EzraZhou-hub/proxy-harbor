@@ -45,25 +45,31 @@ let statusTimer: ReturnType<typeof setInterval> | undefined
 let statusRead = 0
 let pollInProgress = false
 const status = computed(() => managed.value?.state ?? 'idle')
-const managedActive = computed(() => ['preparing', 'monitoring', 'blocking'].includes(status.value))
+const managedActive = computed(() => ['preparing', 'monitoring', 'blocking', 'holding'].includes(status.value))
 const exitRetrying = computed(() => status.value === 'monitoring' && managed.value?.exitState === 'retrying')
 const needsRecovery = computed(() => status.value === 'cleanup_required')
+const exitBlockRetained = computed(() => !statusIssue.value && (managed.value?.filterCount ?? 0) > 0 &&
+ ((status.value === 'holding' && !['blocking_not_confirmed', 'component_coverage_failed', 'component_limit_reached'].includes(managed.value?.reason ?? '')) ||
+  (needsRecovery.value && managed.value?.reason === 'takeover_exit_requires_recovery')))
 const abnormalStop = computed(() => status.value === 'stopped' &&
  !['user_stopped', 'application_exited', 'desktop_exited', 'recovered'].includes(managed.value?.reason ?? ''))
 const statusLabels: Record<string, string> = {
  idle: '未受保护', unavailable: '保护不可用', preparing: '正在准备',
  monitoring: '会话保护中', blocking: '正在阻断并结束',
- stopped: '已停止', failed: '启动失败', cleanup_required: '需要恢复',
+ stopped: '已停止', failed: '启动失败', cleanup_required: '需要恢复', holding: '正在核对阻断规则',
 }
 const managedLabel = computed(() => {
  if (statusIssue.value) return '状态读取失败'
  if (stopRequested.value && status.value !== 'blocking') return '正在结束会话'
+ if (exitBlockRetained.value) return status.value === 'holding' ? '会话保持阻断' : '阻断已保留'
  if (abnormalStop.value) return '会话异常结束'
+ if (status.value === 'stopped' && managed.value?.coworkStopError) return 'Cowork 退出未确认'
  if (exitRetrying.value) return '正在复核出口'
  return statusLabels[status.value] ?? '未受保护'
 })
 const sessionTone = computed(() => {
- if (statusIssue.value || needsRecovery.value || abnormalStop.value || status.value === 'failed' || exitRetrying.value) return 'warning'
+ if (status.value === 'stopped' && managed.value?.coworkStopError) return 'warning'
+ if (statusIssue.value || needsRecovery.value || abnormalStop.value || ['failed', 'holding'].includes(status.value) || exitRetrying.value) return 'warning'
  if (stopRequested.value) return 'working'
  if (status.value === 'monitoring') return 'good'
  if (managedActive.value) return 'working'
@@ -90,18 +96,24 @@ const sessionDescription = computed(() => {
  if (!savedExit.value) return '请保存 v2rayN 节点的固定公网出口 IPv4。'
  if (networkDirty.value) return '有尚未保存的出口设置，请先保存。'
  if (!managed.value.takeoverAvailable) return '当前守护程序未开放 Windows 账户接管。'
- return '请保存 Claude 中的工作并开启 v2rayN 全局模式与 TUN。核对代理和固定出口后，程序会重启已有的 Claude。'
+ return '请先保存工作并开启 v2rayN 全局模式与 TUN。接管会重启 Claude，结束会话时会一并停止本机的 Cowork 服务。'
 })
 const observedExit = computed(() => managed.value?.exitCheckedAt
  ? managed.value.lastObservedExit || '查询失败'
  : '尚未核验')
 const sessionChecks = computed(() => {
  const active = !statusIssue.value && status.value === 'monitoring'
+ const holding = !statusIssue.value && status.value === 'holding'
+ const probeState = managed.value?.exitState
+ const probeStopped = managed.value?.reason === 'exit_monitor_unavailable'
+ const heldProbe = probeStopped ? '检测已停止' : probeState === 'mismatch' ? '出口不符' : probeState === 'failed' || probeState === 'retrying' ? '正在重试' : '持续核验中'
  const dns = statusIssue.value ? '状态未知' : managed.value?.dns === 'system_blocked' ? '全机临时限制' : managed.value?.dns === 'restored' ? '限制已解除' : '待启动'
  return [
-  {id:'exit',name:'代理出口',state:active ? (exitRetrying.value ? '正在复核' : managed.value?.proxyExit ? '已核对' : '待核对') : '未运行',
-   detail:active ? `上次核验通过的出口 ${managed.value?.proxyExit || '待核对'}。出口不匹配时立即阻断。` : '启动前和运行中核对指定代理的公网 IPv4 出口。'},
-  {id:'rules',name:'连接限制',state:active && (managed.value?.filterCount ?? 0)>0 ? '已安装':'未运行',detail:active ? `本次 ${managed.value?.filterCount} 条限制，只允许指定代理入口；IPv6 和 UDP 阻断。`:'启动应用前安装独立限制，故障时先阻断再终止。'},
+  {id:'exit',name:'代理出口',state:holding ? heldProbe : active ? (exitRetrying.value ? '正在复核' : managed.value?.proxyExit ? '已核对' : '待核对') : '未运行',
+   detail:holding ? (probeStopped ? managed.value?.detail : '阻断期间继续核验。两个站点均失败时结束受管进程树。') : active ? `上次核验通过的出口 ${managed.value?.proxyExit || '待核对'}。出口不匹配时立即阻断。两个站点均失败时断网并结束受管进程树。` : '启动前和运行中核对指定代理的公网 IPv4 出口。'},
+   {id:'rules',name:'连接限制',
+    state:exitBlockRetained.value ? '阻断已保留' : holding ? '正在核对' : active && (managed.value?.filterCount ?? 0)>0 ? '已安装' : '未运行',
+    detail:holding || exitBlockRetained.value ? managed.value?.detail : active ? `本次 ${managed.value?.filterCount} 条限制，只允许指定代理入口；IPv6 和 UDP 阻断。` : '启动应用前安装独立限制，故障时先阻断再终止。'},
   {id:'dns',name:'系统 DNS',state:dns,detail:'保护期间限制全机传统 DNS 和 Windows DNS 服务出站。异常残留可在概览执行恢复。'},
  ]
 })
@@ -408,7 +420,7 @@ onUnmounted(() => {
         <strong>当前 Windows 账户</strong>
         <p>v2rayN 接管使用原有的 Claude 配置和登录。可选的 HTTPS 网关入口使用独立临时账户。</p>
        </div></li>
-       <li><Icon name="proxy" /><div><strong>固定代理入口</strong><p>守护程序限制 Claude 和已识别子进程的公网直连，并持续核对固定出口。</p></div></li>
+       <li><Icon name="proxy" /><div><strong>固定代理入口</strong><p>接管期间限制 Claude 和已识别子进程直接连接公网。仅在结束保护时请求停止 Cowork 服务，可能中断本机的 Cowork 任务。</p></div></li>
        <li><Icon name="tray" /><div><strong>收起窗口后继续保护</strong><p>关闭窗口会收起到托盘。彻底退出请使用托盘菜单中的「退出 Proxy Harbor」。</p></div></li>
        <li><Icon name="globe" /><div><strong>系统 DNS 临时限制</strong><p>启动需管理员授权。保护期间可能影响其他程序的传统 DNS 查询。</p></div></li>
       </ul>

@@ -110,6 +110,7 @@ type ManagedSession struct {
 	ExitFailures         uint32 `json:"exitFailures"`
 	ExitFailureLimit     uint32 `json:"exitFailureLimit"`
 	ExitStopCause        string `json:"exitStopCause"`
+	CoworkStopError      uint32 `json:"coworkStopError"`
 	TunIndex             uint32 `json:"tunIndex"`
 	UpdatedAt            string `json:"updatedAt"`
 	BlockedAt            string `json:"blockedAt"`

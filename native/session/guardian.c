@@ -9,6 +9,7 @@
 #include <netioapi.h>
 #include <sddl.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <tlhelp32.h>
@@ -24,7 +25,9 @@
 #endif
 #ifdef PH_CLAUDE_TAKEOVER
 #include "claude_takeover.h"
+#include "cowork.h"
 static CLAUDE_TAKEOVER takeover;
+static wchar_t cowork_path[1024];
 #endif
 
 #define MAX_IMAGES 64
@@ -75,6 +78,9 @@ static unsigned installed;
 static FWP_BYTE_BLOB *component_app_ids[MAX_COMPONENTS];
 static wchar_t component_paths[MAX_COMPONENTS][1024];
 static unsigned component_count;
+// Legacy 1.4.5 recovery only. New sessions never register a service filter.
+static unsigned cowork_index = UINT_MAX;
+static DWORD cowork_stop_error;
 static ULONGLONG component_scan_due;
 static NET_LUID tun_luid;
 static NET_IFINDEX tun_index;
@@ -96,9 +102,15 @@ static char observed_exit[64], expected_exit[16];
 static char blocked_at[32], block_direction[12], blocked_remote[64];
 static UINT64 blocked_filter;
 static unsigned blocked_protocol, blocked_remote_port;
-static HANDLE stop_checks, exit_thread, exit_alarm;
-enum exit_fault { EXIT_HEALTHY, EXIT_MISMATCH, EXIT_REPEATED_FAILURE, EXIT_EXPIRED, EXIT_START_FAILED };
+static HANDLE stop_checks, exit_thread, exit_alarm, probe_now;
+static BYTE proxy_sid[SECURITY_MAX_SID_SIZE];
+static wchar_t proxy_image[1024];
+enum exit_fault { EXIT_HEALTHY, EXIT_MISMATCH, EXIT_REPEATED_FAILURE, EXIT_EXPIRED, EXIT_START_FAILED, EXIT_BOTH_FAILED };
 static SRWLOCK exit_lock = SRWLOCK_INIT;
+// A probe that started before a new process or route was validated cannot
+// authorize that binding. Only the probe thread performs network requests.
+static BOOL holding;
+static ULONGLONG probe_generation, verified_generation;
 static struct exit_health {
     ULONGLONG last_check;
     SYSTEMTIME last_success_at;
@@ -164,6 +176,7 @@ static const char *exit_state(struct exit_health health) {
 static const char *exit_stop_cause(enum exit_fault fault) {
     switch (fault) {
     case EXIT_MISMATCH: return "address_mismatch";
+    case EXIT_BOTH_FAILED: return "both_endpoints_failed";
     case EXIT_REPEATED_FAILURE: return "consecutive_failures";
     case EXIT_EXPIRED: return "verification_expired";
     case EXIT_START_FAILED: return "startup_probe_failed";
@@ -186,7 +199,7 @@ static void status(const char *state, const char *reason) {
               "{\"state\":\"%s\",\"reason\":\"%s\",\"error\":%lu,\"pid\":%lu,"
               "\"guardianPid\":%lu,\"guardianCreated\":%llu,"
               "\"supervisorThreadId\":%lu,"
-              "\"filterCount\":%u,\"componentImages\":%u,"
+              "\"filterCount\":%u,\"componentImages\":%u,\"coworkStopError\":%lu,"
               "\"proxyExit\":\"%s\",\"tunIndex\":%lu,"
               "\"expectedProxyIPv4\":\"%s\",\"v2rayNHTTPPort\":%u,"
               "\"blockedAt\":\"%s\",\"blockedFilterId\":\"%llu\","
@@ -202,7 +215,7 @@ static void status(const char *state, const char *reason) {
               "\"ipv6\":\"%s\"}\n",
               state, reason, error_code, child_pid, GetCurrentProcessId(),
               creation(GetCurrentProcess()), GetCurrentThreadId(), installed + dns_guard.count,
-              component_count,
+              component_count, cowork_stop_error,
               observed_exit, tun_index, expected_exit, proxy_port, blocked_at, blocked_filter,
               block_direction, blocked_protocol, blocked_remote_port,
               blocked_remote[0] ? blocked_remote : "unknown",
@@ -515,7 +528,7 @@ static void make_filter(unsigned image, unsigned rule, FWPM_FILTER0 *filter,
         ++count;
     }
     filter->numFilterConditions = count;
-    if (current_user) {
+    if (current_user && (image < image_count || image - image_count != cowork_index)) {
         // Match both the installed image and the Windows user's SID. Inbound
         // connections from outside loopback are blocked; the client's local
         // bridge (Code mode, MCP helpers) may still accept 127.0.0.1 clients.
@@ -669,7 +682,7 @@ static DWORD record_components(void) {
         return ERROR_WRITE_FAULT;
     DWORD error = 0;
     for (unsigned i = 0; i < component_count && !error; ++i)
-        if (fputws(component_paths[i], file) == WEOF ||
+        if (fputws(i == cowork_index ? L"@cowork" : component_paths[i], file) == WEOF ||
             fputws(L"\n", file) == WEOF)
             error = ERROR_WRITE_FAULT;
     if (fclose(file) && !error)
@@ -691,6 +704,16 @@ static DWORD load_components(void) {
         line[wcscspn(line, L"\r\n")] = 0;
         if (!line[0])
             continue;
+#ifdef PH_CLAUDE_TAKEOVER
+        if (!wcscmp(line, L"@cowork")) {
+            if (!current_user || component_count || !cowork_image(images[0], cowork_path)) {
+                error = ERROR_INVALID_DATA;
+                break;
+            }
+            cowork_index = 0;
+            wcscpy_s(line, ARRAYSIZE(line), cowork_path);
+        }
+#endif
         BOOL known = FALSE;
         for (unsigned i = 0; i < component_count; ++i)
             known = known || !_wcsicmp(component_paths[i], line);
@@ -710,12 +733,10 @@ static DWORD load_components(void) {
     fclose(file);
     return error;
 }
-static DWORD install_component_slot(unsigned index, BOOL block_all) {
+static DWORD install_component_slot(unsigned index, unsigned start, unsigned end) {
     DWORD e = FwpmTransactionBegin0(engine, 0);
     if (e)
         return e;
-    unsigned start = block_all ? BASE_RULES : 0;
-    unsigned end = block_all ? rule_limit() : BASE_RULES;
     unsigned slot = image_count + index;
     for (unsigned r = start; !e && r < end; ++r) {
         FWPM_FILTER0 f;
@@ -741,7 +762,7 @@ static DWORD install_component_slot(unsigned index, BOOL block_all) {
 // destinations, which are all non-loopback IPv6 remote addresses), or a
 // Happy Eyeballs IPv6 attempt: the IPv6 attempt is blocked and only the
 // IPv4 path to the local proxy can succeed.
-static DWORD add_component(const wchar_t *path) {
+static DWORD add_component(const wchar_t *path, BOOL block_all) {
     for (unsigned i = 0; i < component_count; ++i)
         if (!_wcsicmp(component_paths[i], path))
             return 0;
@@ -759,7 +780,7 @@ static DWORD add_component(const wchar_t *path) {
     // first would let a failed record orphan live filters instead.
     error = record_components();
     if (!error)
-        error = install_component_slot(index, FALSE);
+        error = install_component_slot(index, 0, block_all ? rule_limit() : BASE_RULES);
     if (error) {
         // Fail closed: an uncovered component image must not keep running
         // under a session that claims to cover the whole process tree.
@@ -773,117 +794,88 @@ static DWORD add_component(const wchar_t *path) {
     return error;
 }
 #ifdef PH_CLAUDE_TAKEOVER
-enum process_link { PROCESS_UNCHECKED, PROCESS_VISITING, PROCESS_UNRELATED, PROCESS_DESCENDANT };
-struct process_link_entry {
-    DWORD pid, parent;
-    enum process_link link;
-};
-
-static int compare_process_ids(const void *left, const void *right) {
-    DWORD a = ((const struct process_link_entry *)left)->pid;
-    DWORD b = ((const struct process_link_entry *)right)->pid;
-    return (a > b) - (a < b);
-}
-
-static struct process_link_entry *find_process(struct process_link_entry *entries, size_t count,
-                                               DWORD pid) {
-    const struct process_link_entry key = {pid, 0, PROCESS_UNCHECKED};
-    return bsearch(&key, entries, count, sizeof(*entries), compare_process_ids);
-}
-
-static BOOL is_descendant(struct process_link_entry *entries, size_t count,
-                          struct process_link_entry *entry, DWORD root) {
-    struct process_link_entry *ancestor = entry;
-    while (ancestor && ancestor->link == PROCESS_UNCHECKED) {
-        ancestor->link = PROCESS_VISITING;
-        if (ancestor->parent == root)
-            break;
-        ancestor = find_process(entries, count, ancestor->parent);
+static DWORD cover_child(const wchar_t *image, BOOL *added) {
+    unsigned before = component_count;
+    DWORD result = add_component(image, emergency);
+    *added = component_count > before;
+    if (result || !*added)
+        return result;
+    // Read back new filters immediately. The regular integrity check covers
+    // all previously registered images without re-reading per process.
+    unsigned slot = image_count + before;
+    unsigned end = emergency ? rule_limit() : BASE_RULES;
+    for (unsigned r = 0; r < end; ++r) {
+        GUID key = image_rule_key(slot, r);
+        FWPM_FILTER0 *filter = NULL;
+        DWORD error = FwpmFilterGetByKey0(engine, &key, &filter);
+        if (error)
+            return error;
+        BOOL valid = owned(filter, slot, r) &&
+                     filter->filterId == filter_ids[slot * MAX_SESSION_RULES + r];
+        FwpmFreeMemory0((void **)&filter);
+        if (!valid)
+            return ERROR_INVALID_OWNER;
     }
-    BOOL descendant = ancestor &&
-                      (ancestor->parent == root || ancestor->link == PROCESS_DESCENDANT);
-    // Cache the result for this chain. A cycle cannot reach the root.
-    while (entry && entry->link == PROCESS_VISITING) {
-        entry->link = descendant ? PROCESS_DESCENDANT : PROCESS_UNRELATED;
-        if (entry->parent == root)
-            break;
-        entry = find_process(entries, count, entry->parent);
-    }
-    return descendant;
+    return 0;
 }
 
-static DWORD read_process_snapshot(struct process_link_entry **entries, size_t *count) {
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
-        return GetLastError();
-    size_t capacity = 0;
-    DWORD error = 0;
-    PROCESSENTRY32W entry = {0};
-    entry.dwSize = sizeof(entry);
-    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
-        if (*count == capacity) {
-            if (capacity > SIZE_MAX / sizeof(**entries) / 2) {
-                error = ERROR_OUTOFMEMORY;
-                break;
-            }
-            size_t next = capacity ? capacity * 2 : 128;
-            struct process_link_entry *grown = realloc(*entries, next * sizeof(*grown));
-            if (!grown) {
-                error = ERROR_OUTOFMEMORY;
-                break;
-            }
-            *entries = grown;
-            capacity = next;
-        }
-        struct process_link_entry link = {entry.th32ProcessID, entry.th32ParentProcessID, PROCESS_UNCHECKED};
-        (*entries)[(*count)++] = link;
+static DWORD cowork_report(const char *phase, COWORK_STATUS state, DWORD error) {
+    static unsigned attempts;
+    static DWORD last_running_pid;
+    if (state.running_pid)
+        last_running_pid = state.running_pid;
+    char data[512];
+    sprintf_s(data, sizeof(data),
+              "{\"phase\":\"%s\",\"serviceState\":%lu,\"pid\":%lu,\"lastRunningPid\":%lu,"
+              "\"identity\":\"%s\",\"processError\":%lu,\"stopSent\":%s,"
+              "\"runtimeType\":%lu,\"check\":\"%s\",\"error\":%lu}\n",
+              phase, state.state, state.pid, last_running_pid,
+              state.identity ? state.identity : "", state.process_error, state.stop_sent ? "true" : "false",
+              state.runtime_type, state.check ? state.check : "", error);
+    if (!strcmp(phase, "stop"))
+        write_file(attempts++ ? L"cowork-stop-retry.json" : L"cowork-stop.json", data);
+    write_file(L"cowork-service.json", data);
+    return error;
+}
+
+static DWORD cowork_finish(BOOL stop) {
+    COWORK_STATUS state = {0};
+    if (!cowork_image(images[0], cowork_path))
+        return cowork_report("stop", state, ERROR_INVALID_NAME);
+    DWORD error = cowork_service(cowork_path, stop, &state);
+    if (!error && state.state && state.state != SERVICE_STOPPED) {
+        state.check = "still_running";
+        error = ERROR_BUSY;
     }
     if (!error) {
-        DWORD enumeration_error = GetLastError();
-        if (enumeration_error != ERROR_NO_MORE_FILES)
-            error = enumeration_error;
+        ULONGLONG deadline = GetTickCount64() + (stop ? 2000 : 0);
+        while (((error = cowork_residual(cowork_path)) == ERROR_BUSY || error == ERROR_ACCESS_DENIED) &&
+               GetTickCount64() < deadline)
+            Sleep(100);
+        if (error)
+            state.check = "residual_process";
     }
-    CloseHandle(snapshot);
-    return error;
+    return cowork_report(stop ? "stop" : "verify_exit", state, error);
 }
-#endif
 
-// Cover each distinct image in the managed root's descendant tree.
-// Parent-PID linkage can miss a descendant that detaches from that tree.
-static DWORD scan_components(void) {
-#ifndef PH_CLAUDE_TAKEOVER
-    return 0;
-#else
-    if (!current_user || !takeover.root_pid)
-        return 0;
-    struct process_link_entry *entries = NULL;
-    size_t count = 0;
-    DWORD error = read_process_snapshot(&entries, &count);
-    if (!error && count)
-        qsort(entries, count, sizeof(*entries), compare_process_ids);
-    for (size_t i = 0; i < count && !error; ++i) {
-        if (entries[i].pid == takeover.root_pid ||
-            !is_descendant(entries, count, &entries[i], takeover.root_pid))
-            continue;
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entries[i].pid);
-        if (!process)
-            // The descendant already exited, or was never ours to open;
-            // a short-lived helper needs no rule once it is gone.
-            continue;
-        wchar_t path[1024];
-        DWORD length = 1024;
-        if (QueryFullProcessImageNameW(process, 0, path, &length) && length) {
-            const wchar_t *image_path = path;
-            if (!wcsncmp(image_path, L"\\\\?\\", 4))
-                image_path += 4;
-            if (_wcsicmp(image_path, images[0]))
-                error = add_component(image_path);
-        }
-        CloseHandle(process);
-    }
-    free(entries);
-    return error;
+static BOOL takeover_empty(void) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    return takeover.job && QueryInformationJobObject(takeover.job,
+               JobObjectBasicAccountingInformation, &info, sizeof(info), NULL) &&
+           !info.ActiveProcesses;
+}
+
 #endif
+static DWORD scan_components(void) {
+#ifdef PH_CLAUDE_TAKEOVER
+    if (current_user && takeover.job)
+        return ClaudeTakeoverScan(&takeover, directory, cover_child);
+#endif
+    return 0;
+}
+static const char *coverage_failure(DWORD error) {
+    return error == ERROR_MORE_DATA && component_count == MAX_COMPONENTS
+               ? "component_limit_reached" : "component_coverage_failed";
 }
 static DWORD remove_owned(void) {
     DWORD e = FwpmTransactionBegin0(engine, 0);
@@ -971,7 +963,7 @@ static BOOL any_existing(void) {
 #ifdef PH_CLAUDE_TAKEOVER
     if (current_user) {
         BOOL active;
-        return ClaudeTakeoverFind(&takeover, FALSE, &active) || active;
+        return ClaudeTakeoverFind(&takeover, FALSE, &active, NULL) || active;
     }
 #endif
     if (user_identity)
@@ -1003,6 +995,37 @@ static BOOL any_existing(void) {
     CloseHandle(snapshot);
     return found;
 }
+#ifdef PH_CLAUDE_TAKEOVER
+#define TAKEOVER_EXIT_QUIET_MS 2000
+
+static DWORD block_replacement(HANDLE process) {
+    wchar_t path[1024];
+    DWORD length = ARRAYSIZE(path);
+    if (!QueryFullProcessImageNameW(process, 0, path, &length))
+        return GetLastError();
+    const wchar_t *image = !wcsncmp(path, L"\\\\?\\", 4) ? path + 4 : path;
+    if (!_wcsicmp(image, images[0]))
+        return ERROR_SUCCESS;
+    return add_component(image, TRUE);
+}
+
+static const char *confirm_takeover_exit(DWORD quiet_ms, DWORD *error) {
+    ULONGLONG deadline = GetTickCount64() + quiet_ms;
+    for (;;) {
+        BOOL active;
+        *error = ClaudeTakeoverFind(&takeover, FALSE, &active, block_replacement);
+        if (*error)
+            return "takeover_exit_unconfirmed";
+        if (active) {
+            *error = ERROR_BUSY;
+            return "takeover_application_still_running";
+        }
+        if (GetTickCount64() >= deadline)
+            return NULL;
+        Sleep(200);
+    }
+}
+#endif
 static DWORD listener_pid(void) {
     DWORD size = 0;
     GetExtendedTcpTable(NULL, &size, FALSE, AF_INET,
@@ -1095,6 +1118,33 @@ static BOOL v2rayn_owner(DWORD *pid, ULONGLONG *born) {
          WaitForSingleObject(core, 0) == WAIT_TIMEOUT;
     CloseHandle(core);
     return ok;
+}
+static BOOL trusted_proxy(HANDLE process, DWORD pid, ULONGLONG born) {
+    if (!process || !born || creation(process) != born || GetProcessId(process) != pid ||
+        WaitForSingleObject(process, 0) != WAIT_TIMEOUT || !same_image(process, proxy_image))
+        return FALSE;
+    HANDLE token;
+    BYTE user[256];
+    DWORD length;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+        return FALSE;
+    BOOL valid = GetTokenInformation(token, TokenUser, user, sizeof(user), &length) &&
+                 EqualSid(((TOKEN_USER *)user)->User.Sid, proxy_sid);
+    CloseHandle(token);
+    return valid && listener_pid() == pid;
+}
+
+static HANDLE verified_listener(void) {
+    DWORD pid;
+    ULONGLONG born;
+    if (!v2rayn_owner(&pid, &born))
+        return NULL;
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process && !trusted_proxy(process, pid, born)) {
+        CloseHandle(process);
+        return NULL;
+    }
+    return process;
 }
 static BOOL tun_ok(BOOL initial) {
     if (lab || (user_identity && !require_tun))
@@ -1357,24 +1407,51 @@ static void expire_exit(ULONGLONG now) {
         exit_health.fault = EXIT_EXPIRED;
 }
 
+static BOOL both_endpoints_failed(const struct exit_report *report) {
+    if (report->count != ARRAYSIZE(exit_endpoints))
+        return FALSE;
+    for (unsigned i = 0; i < report->count; ++i)
+        if (!report->attempts[i].error || report->attempts[i].error == ERROR_OPERATION_ABORTED)
+            return FALSE;
+    return TRUE;
+}
+
 static struct exit_health record_exit_round(BOOL initial, BOOL success, BOOL mismatch,
-                                            ULONGLONG completed, const SYSTEMTIME *checked_at) {
+                                            ULONGLONG completed, const SYSTEMTIME *checked_at,
+                                            ULONGLONG generation, const struct exit_report *report) {
     AcquireSRWLockExclusive(&exit_lock);
-    if (!initial)
-        expire_exit(completed);
-    if (exit_health.fault == EXIT_HEALTHY) {
-        if (success && !mismatch) {
-            exit_health.last_check = completed;
-            exit_health.last_success_at = *checked_at;
-            exit_health.failures = 0;
-        } else {
+    // Terminal even during a hold. A later probe must never reopen this Job.
+    if (exit_health.fault == EXIT_BOTH_FAILED) {
+        struct exit_health terminal = exit_health;
+        ReleaseSRWLockExclusive(&exit_lock);
+        return terminal;
+    }
+    if (current_user && !initial && !success && both_endpoints_failed(report)) {
+        exit_health.fault = EXIT_BOTH_FAILED;
+        if (exit_health.failures < UINT_MAX)
             ++exit_health.failures;
-            if (mismatch)
-                exit_health.fault = EXIT_MISMATCH;
-            else if (initial)
-                exit_health.fault = EXIT_START_FAILED;
-            else if (exit_health.failures >= EXIT_FAILURE_LIMIT)
-                exit_health.fault = EXIT_REPEATED_FAILURE;
+    } else {
+        if (!initial)
+            expire_exit(completed);
+        if (holding && generation == probe_generation && success && !mismatch) {
+            exit_health.fault = EXIT_HEALTHY;
+            verified_generation = generation;
+        }
+        if (exit_health.fault == EXIT_HEALTHY || holding) {
+            if (success && !mismatch) {
+                exit_health.last_check = completed;
+                exit_health.last_success_at = *checked_at;
+                exit_health.failures = 0;
+            } else {
+                if (exit_health.failures < UINT_MAX)
+                    ++exit_health.failures;
+                if (mismatch)
+                    exit_health.fault = EXIT_MISMATCH;
+                else if (initial)
+                    exit_health.fault = EXIT_START_FAILED;
+                else if (exit_health.failures >= EXIT_FAILURE_LIMIT)
+                    exit_health.fault = EXIT_REPEATED_FAILURE;
+            }
         }
     }
     struct exit_health health = exit_health;
@@ -1470,15 +1547,26 @@ static BOOL exit_ok(BOOL initial, DWORD *startup_error) {
         return TRUE;
     }
 
+    AcquireSRWLockShared(&exit_lock);
+    ULONGLONG generation = probe_generation;
+    BOOL retry_blocked = holding;
+    ReleaseSRWLockShared(&exit_lock);
     ULONGLONG deadline = GetTickCount64() + EXIT_ATTEMPT_MS * ARRAYSIZE(exit_endpoints);
-    if (!initial) {
+    if (!initial && !retry_blocked) {
         ULONGLONG expires = exit_snapshot().last_check + EXIT_MAX_AGE_MS;
         if (expires < deadline)
             deadline = expires;
     }
     char observed[64] = {0};
     struct exit_report report = {0};
-    DWORD error = query_exit(observed, &report, deadline);
+    HANDLE listener = current_user && require_tun ? verified_listener() : NULL;
+    DWORD error = current_user && require_tun && !listener ? ERROR_INVALID_OWNER :
+                  query_exit(observed, &report, deadline);
+    if (listener) {
+        if (WaitForSingleObject(listener, 0) != WAIT_TIMEOUT || listener_pid() != GetProcessId(listener))
+            error = ERROR_INVALID_OWNER;
+        CloseHandle(listener);
+    }
     if (error == ERROR_OPERATION_ABORTED)
         return FALSE;
 
@@ -1486,7 +1574,7 @@ static BOOL exit_ok(BOOL initial, DWORD *startup_error) {
     BOOL mismatch = !error && baseline[0] && strcmp(observed, baseline) != 0;
     SYSTEMTIME checked_at;
     GetSystemTime(&checked_at);
-    struct exit_health health = record_exit_round(initial, !error, mismatch, GetTickCount64(), &checked_at);
+    struct exit_health health = record_exit_round(initial, !error, mismatch, GetTickCount64(), &checked_at, generation, &report);
     if (initial) {
         *startup_error = mismatch ? ERROR_INVALID_DATA : error;
         if (health.fault == EXIT_HEALTHY)
@@ -1557,10 +1645,12 @@ static DWORD WINAPI check_exits(LPVOID unused) {
     for (;;) {
         ULONGLONG now = GetTickCount64();
         DWORD wait = next > now ? (DWORD)(next - now) : 0;
-        if (WaitForSingleObject(stop_checks, wait) != WAIT_TIMEOUT)
+        HANDLE signals[] = {stop_checks, probe_now};
+        DWORD signal = WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, wait);
+        if (signal != WAIT_TIMEOUT && signal != WAIT_OBJECT_0 + 1)
             break;
         ULONGLONG started = GetTickCount64();
-        if (!exit_ok(FALSE, NULL))
+        if (!exit_ok(FALSE, NULL) && !current_user)
             break;
         next = exit_snapshot().failures
             ? GetTickCount64() + EXIT_RETRY_MS
@@ -2227,6 +2317,235 @@ static BOOL verify_binding(BOOL require_filter_ids) {
 static BOOL verify_filters(void) {
     return verify_binding(TRUE);
 }
+#ifdef PH_CLAUDE_TAKEOVER
+static DWORD block_takeover(void) {
+    DWORD error = FwpmTransactionBegin0(engine, 0);
+    if (error)
+        return error;
+    unsigned slots = image_count + component_count;
+    for (unsigned i = 0; !error && i < slots; ++i)
+        for (unsigned r = BASE_RULES; !error && r < rule_limit(); ++r) {
+            GUID key = image_rule_key(i, r);
+            FWPM_FILTER0 *existing = NULL;
+            error = FwpmFilterGetByKey0(engine, &key, &existing);
+            UINT64 *id = &filter_ids[i * MAX_SESSION_RULES + r];
+            if (error == FWP_E_FILTER_NOT_FOUND) {
+                FWPM_FILTER0 filter;
+                FWPM_FILTER_CONDITION0 conditions[MAX_CONDITIONS];
+                make_filter(i, r, &filter, conditions);
+                error = FwpmFilterAdd0(engine, &filter, NULL, id);
+            } else if (!error) {
+                if (!owned(existing, i, r))
+                    error = ERROR_INVALID_OWNER;
+                else
+                    *id = existing->filterId;
+                FwpmFreeMemory0((void **)&existing);
+            }
+        }
+    if (!error)
+        error = FwpmTransactionCommit0(engine);
+    if (error)
+        FwpmTransactionAbort0(engine);
+    else if (!emergency) {
+        installed += slots * (rule_limit() - BASE_RULES);
+        emergency = TRUE;
+    }
+    return error;
+}
+
+static DWORD remove_takeover_block(void) {
+    DWORD error = FwpmTransactionBegin0(engine, 0);
+    if (error)
+        return error;
+    if (!verify_filters())
+        error = ERROR_INVALID_STATE;
+    unsigned slots = image_count + component_count;
+    for (unsigned i = 0; !error && i < slots; ++i)
+        for (unsigned r = BASE_RULES; !error && r < rule_limit(); ++r) {
+            GUID key = image_rule_key(i, r);
+            FWPM_FILTER0 *filter = NULL;
+            error = FwpmFilterGetByKey0(engine, &key, &filter);
+            if (!error && (!owned(filter, i, r) ||
+                           filter->filterId != filter_ids[i * MAX_SESSION_RULES + r]))
+                error = ERROR_INVALID_OWNER;
+            if (filter)
+                FwpmFreeMemory0((void **)&filter);
+            if (!error)
+                error = FwpmFilterDeleteByKey0(engine, &key);
+        }
+    if (!error)
+        error = FwpmTransactionCommit0(engine);
+    if (error)
+        FwpmTransactionAbort0(engine);
+    else {
+        installed -= slots * (rule_limit() - BASE_RULES);
+        emergency = FALSE;
+    }
+    return error;
+}
+
+static DWORD reject_external_takeover(HANDLE process) {
+    BOOL member = FALSE;
+    if (!IsProcessInJob(process, takeover.job, &member))
+        return GetLastError();
+    if (member)
+        return 0;
+    DWORD error = block_replacement(process);
+    return error ? error : ERROR_INVALID_OWNER;
+}
+
+static const char *takeover_resume_health(DWORD *error) {
+    if (stop_requested())
+        return "user_stopped";
+    if (system_dns_enabled && (!dns_watch || WaitForSingleObject(dns_watch, 0) != WAIT_TIMEOUT ||
+                               SystemDNSVerify(&dns_guard)))
+        return "dns_guard_failed";
+    *error = ClaudeTakeoverHealth(&takeover);
+    if (*error)
+        return "component_check_failed";
+    BOOL active;
+    *error = ClaudeTakeoverFind(&takeover, FALSE, &active, reject_external_takeover);
+    return *error ? "takeover_resume_identity_failed" : NULL;
+}
+
+static void require_new_probe(void) {
+    AcquireSRWLockExclusive(&exit_lock);
+    holding = TRUE;
+    ++probe_generation;
+    ReleaseSRWLockExclusive(&exit_lock);
+    SetEvent(probe_now);
+}
+
+static BOOL probe_confirmed(void) {
+    return verified_generation == probe_generation && !exit_health.failures &&
+           exit_health.fault == EXIT_HEALTHY &&
+           GetTickCount64() - exit_health.last_check < EXIT_MAX_AGE_MS;
+}
+
+static const char *rebind_network(DWORD *proxy_pid) {
+    // A successful probe during an outage cannot certify the restored route,
+    // even if Windows reuses the interface LUID.
+    static BOOL pending_probe;
+    if (WaitForSingleObject(proxy_process, 0) != WAIT_TIMEOUT || listener_pid() != *proxy_pid) {
+        pending_probe = TRUE;
+        if (!require_tun || dedicated_proxy)
+            return "proxy_unavailable";
+        HANDLE next = verified_listener();
+        if (!next)
+            return "proxy_unavailable";
+        CloseHandle(proxy_process);
+        proxy_process = next;
+        *proxy_pid = GetProcessId(next);
+    }
+    if (!tun_ok(FALSE)) {
+        pending_probe = TRUE;
+        if (!require_tun || !tun_ok(TRUE))
+            return "tun_route_changed";
+    }
+    if (pending_probe) {
+        require_new_probe();
+        pending_probe = FALSE;
+    }
+    return NULL;
+}
+
+static const char *resume_takeover(DWORD *proxy_pid, DWORD *error) {
+    if (exit_snapshot().fault == EXIT_BOTH_FAILED)
+        return "exit_unverified";
+    *error = block_takeover();
+    if (*error)
+        return "blocking_not_confirmed";
+    if (exit_thread && WaitForSingleObject(exit_thread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(exit_thread);
+        exit_thread = NULL;
+    }
+    if (!exit_thread) {
+        require_new_probe();
+        exit_thread = CreateThread(NULL, 0, check_exits, NULL, 0, NULL);
+        if (!exit_thread) {
+            *error = GetLastError();
+            return "exit_monitor_unavailable";
+        }
+    }
+    *error = scan_components();
+    if (*error)
+        return coverage_failure(*error);
+    if (!verify_filters())
+        return "takeover_resume_policy_failed";
+    const char *reason = takeover_resume_health(error);
+    if (reason)
+        return reason;
+    reason = rebind_network(proxy_pid);
+    if (reason)
+        return reason;
+    if (WaitForSingleObject(takeover.root, 0) != WAIT_TIMEOUT) {
+        HANDLE successor = NULL;
+        *error = ClaudeTakeoverSuccessor(&takeover, &successor);
+        if (*error)
+            return "takeover_resume_identity_failed";
+        if (!successor)
+            return "takeover_resume_not_found";
+        CloseHandle(takeover.root);
+        takeover.root = successor;
+        takeover.root_pid = GetProcessId(successor);
+        child_pid = takeover.root_pid;
+        require_new_probe();
+    }
+    if (!exit_thread || WaitForSingleObject(exit_thread, 0) != WAIT_TIMEOUT)
+        return "exit_monitor_unavailable";
+    AcquireSRWLockShared(&exit_lock);
+    BOOL ready = probe_confirmed();
+    enum exit_fault fault = exit_health.fault;
+    ReleaseSRWLockShared(&exit_lock);
+    if (!ready)
+        return fault == EXIT_MISMATCH ? "exit_mismatch" : "takeover_resume_exit_unverified";
+    int event = blocked_event();
+    if (event < 0)
+        return "monitor_unavailable";
+    if (event > 0) {
+        // The original incident has already forced a block. Require a clean
+        // interval and another fresh probe before returning to monitoring.
+        GetSystemTimeAsFileTime(&began);
+        require_new_probe();
+        return "bypass_blocked";
+    }
+    reason = takeover_resume_health(error);
+    if (reason)
+        return reason;
+    if (!ClaudeTakeoverCovered(&takeover, takeover.root) ||
+        WaitForSingleObject(takeover.root, 0) != WAIT_TIMEOUT)
+        return "takeover_resume_identity_failed";
+    if (WaitForSingleObject(proxy_process, 0) != WAIT_TIMEOUT || listener_pid() != *proxy_pid)
+        return "proxy_unavailable";
+    if (!tun_ok(FALSE))
+        return "tun_route_changed";
+    // A new helper may have started during the network and identity checks.
+    // Cover it under the emergency policy before removing any blocks.
+    if (WaitForSingleObject(takeover.job_changed, 0) == WAIT_OBJECT_0) {
+        *error = scan_components();
+        if (*error)
+            return coverage_failure(*error);
+    }
+    // Serialize the final decision with fault publication from the probe thread.
+    AcquireSRWLockExclusive(&exit_lock);
+    if (stop_requested())
+        reason = "user_stopped";
+    else if (!probe_confirmed())
+        reason = "takeover_resume_exit_unverified";
+    else {
+        *error = remove_takeover_block();
+        if (*error)
+            reason = "takeover_resume_policy_failed";
+        else {
+            holding = FALSE;
+            ResetEvent(exit_alarm);
+        }
+    }
+    ReleaseSRWLockExclusive(&exit_lock);
+    return reason;
+}
+
+#endif
 #ifdef PH_CLAUDE_MSIX
 static DWORD recover_claude_registration(void) {
     BOOL registered;
@@ -2364,6 +2683,12 @@ static DWORD proxy_identity(BOOL recover) {
             return e;
         }
         sid = ((TOKEN_USER *)user)->User.Sid;
+        if (!CopySid(sizeof(proxy_sid), proxy_sid, sid)) {
+            DWORD e = GetLastError();
+            CloseHandle(token);
+            return e;
+        }
+        wcscpy_s(proxy_image, ARRAYSIZE(proxy_image), image);
         wchar_t *text = NULL;
         if (!ConvertSidToStringSidW(sid, &text)) {
             CloseHandle(token);
@@ -2803,7 +3128,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if ((!current_user || recover) && (!current_user || (app_ids[0] || installed)) && any_existing()) {
         error_code = ERROR_BUSY;
-        reason = "application_already_running";
+        reason = current_user ? "takeover_recovery_waiting" : "application_already_running";
         goto finish;
     }
     if (recover) {
@@ -2824,6 +3149,24 @@ int wmain(int argc, wchar_t **argv) {
                 goto finish;
         }
         error_code = load_events_previous();
+#ifdef PH_CLAUDE_TAKEOVER
+        if (!error_code && current_user && installed && cowork_index != UINT_MAX) {
+            // An untrusted recovery file alone cannot authorize a service stop.
+            if (!verify_binding(FALSE))
+                error_code = ERROR_INVALID_OWNER;
+            else if (!ClaudeMSIXInstalledImage(images[0], claude_package)) {
+                // An update may have replaced the service. Never control the
+                // replacement when retiring the old package's verified rules.
+                error_code = cowork_residual(cowork_path);
+            }
+            else
+                error_code = cowork_finish(TRUE);
+            if (error_code) {
+                reason = "cowork_stop_pending";
+                goto finish;
+            }
+        }
+#endif
 #ifdef PH_CLAUDE_MSIX
         if (!error_code && claude_msix && account.created) {
             error_code = recover_claude_registration();
@@ -2835,6 +3178,10 @@ int wmain(int argc, wchar_t **argv) {
             error_code = SessionAccountRetire(&account);
         if (!error_code && system_dns_enabled)
             error_code = SystemDNSRemove(&dns_guard);
+        if (!error_code && current_user && (app_ids[0] || installed) && any_existing()) {
+            error_code = ERROR_BUSY;
+            reason = "takeover_recovery_waiting";
+        }
         if (!error_code)
             error_code = remove_owned();
         if (!error_code && user_identity && !current_user)
@@ -2941,7 +3288,8 @@ int wmain(int argc, wchar_t **argv) {
     }
     stop_checks = CreateEventW(NULL, TRUE, FALSE, NULL);
     exit_alarm = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!stop_checks || !exit_alarm) {
+    probe_now = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!stop_checks || !exit_alarm || !probe_now) {
         error_code = ERROR_NO_SYSTEM_RESOURCES;
         goto finish;
     }
@@ -2963,7 +3311,7 @@ int wmain(int argc, wchar_t **argv) {
             BOOL active;
             reason = "takeover_restart_failed";
             status("preparing", "taking_over");
-            error_code = ClaudeTakeoverFind(&takeover, TRUE, &active);
+            error_code = ClaudeTakeoverFind(&takeover, TRUE, &active, NULL);
             if (!error_code && (any_existing() || stop_requested() || exit_stop_reason() || !verify_filters()))
                 error_code = ERROR_BUSY;
         }
@@ -2987,8 +3335,11 @@ int wmain(int argc, wchar_t **argv) {
         goto finish;
     }
     running = TRUE;
-    reason = "application_exited";
     ULONGLONG next_verify = 0;
+#ifdef PH_CLAUDE_TAKEOVER
+monitor_session:
+#endif
+    reason = "application_exited";
     status("monitoring", "proxy_only");
     while (active_processes()) {
         const char *fault = exit_stop_reason();
@@ -3000,7 +3351,17 @@ int wmain(int argc, wchar_t **argv) {
             reason = "user_stopped";
             break;
         }
-        if (WaitForSingleObject(parent, 0) != WAIT_TIMEOUT) {
+        if (current_user && GetTickCount64() >= component_scan_due) {
+            // Notifications accelerate discovery; a timer covers missed events.
+            DWORD coverage = scan_components();
+            if (coverage) {
+                error_code = coverage;
+                reason = coverage_failure(coverage);
+                break;
+            }
+            component_scan_due = GetTickCount64() + 2000;
+        }
+        if (!current_user && WaitForSingleObject(parent, 0) != WAIT_TIMEOUT) {
             reason = "desktop_exited";
             break;
         }
@@ -3008,6 +3369,10 @@ int wmain(int argc, wchar_t **argv) {
             (!dns_watch || WaitForSingleObject(dns_watch, 0) != WAIT_TIMEOUT ||
              SystemDNSVerify(&dns_guard))) {
             reason = "dns_guard_failed";
+            break;
+        }
+        if (current_user && WaitForSingleObject(exit_thread, 0) != WAIT_TIMEOUT) {
+            reason = "exit_monitor_unavailable";
             break;
         }
         if (WaitForSingleObject(proxy_process, 0) != WAIT_TIMEOUT ||
@@ -3043,20 +3408,6 @@ int wmain(int argc, wchar_t **argv) {
             }
         }
         ULONGLONG now = GetTickCount64();
-        if (current_user && now >= component_scan_due) {
-            // Cover newly observed descendant images before their next
-            // network attempt can be assumed safe. A component that
-            // cannot be covered ends the session instead of running
-            // outside the WFP rule set.
-            DWORD coverage = scan_components();
-            if (coverage) {
-                error_code = coverage;
-                reason = coverage == ERROR_MORE_DATA && component_count == MAX_COMPONENTS
-                             ? "component_limit_reached" : "component_coverage_failed";
-                break;
-            }
-            component_scan_due = now + 2000;
-        }
         if (now >= next_verify) {
             if (user_identity && !lab && !desktop_client &&
                 !SessionAccountBrowserPolicyValid(&account, proxy_port)) {
@@ -3070,11 +3421,66 @@ int wmain(int argc, wchar_t **argv) {
             next_verify = now + 1000;
             status("monitoring", "proxy_only");
         }
-        if (WaitForSingleObject(exit_alarm, 200) == WAIT_FAILED) {
+        HANDLE signals[3] = {exit_alarm};
+        DWORD signal_count = 1;
+#ifdef PH_CLAUDE_TAKEOVER
+        if (current_user) {
+            signals[signal_count++] = takeover.root;
+            signals[signal_count++] = takeover.job_changed;
+        }
+#endif
+        DWORD wake = WaitForMultipleObjects(signal_count, signals, FALSE, 200);
+        if (wake == WAIT_FAILED) {
             reason = "monitor_unavailable";
             break;
         }
+#ifdef PH_CLAUDE_TAKEOVER
+        if (current_user && wake == WAIT_OBJECT_0 + 2)
+            component_scan_due = 0;
+#endif
     }
+#ifdef PH_CLAUDE_TAKEOVER
+    if (current_user && strcmp(reason, "user_stopped") && !stop_requested()) {
+        if (exit_snapshot().fault == EXIT_BOTH_FAILED) {
+            reason = "exit_unverified";
+            goto finish;
+        }
+        error_code = block_takeover();
+        status("holding", error_code ? "blocking_not_confirmed" :
+               !strcmp(reason, "application_exited") ? "takeover_rechecking" : reason);
+        require_new_probe();
+        while (!stop_requested()) {
+            // Once the Job is empty no in-Job successor can take over.
+            if (takeover_empty()) {
+                reason = "application_exited";
+                error_code = 0;
+                goto finish;
+            }
+            reason = resume_takeover(&proxy_pid, &error_code);
+            if (exit_snapshot().fault == EXIT_BOTH_FAILED) {
+                reason = "exit_unverified";
+                error_code = 0;
+                goto finish;
+            }
+            if (!reason) {
+                next_verify = 0;
+                component_scan_due = 0;
+                goto monitor_session;
+            }
+            if (!strcmp(reason, "user_stopped"))
+                break;
+            status("holding", reason);
+            if (!strcmp(reason, "blocking_not_confirmed"))
+                Sleep(1000);
+            else
+                WaitForSingleObject(takeover.job_changed, 1000);
+        }
+        reason = "user_stopped";
+        error_code = 0;
+    } else if (current_user && stop_requested()) {
+        reason = "user_stopped";
+    }
+#endif
 finish:
     if (stop_checks)
         SetEvent(stop_checks);
@@ -3097,19 +3503,39 @@ finish:
                   takeover.prepare_stage ? takeover.prepare_stage : "");
         write_file(L"takeover-start-error.json", report);
     }
-    if (current_user && running && !strcmp(reason, "application_exited") &&
-        ClaudeTakeoverHealth(&takeover) == ERROR_INVALID_OWNER)
-        reason = "unlisted_component";
     if (current_user && takeover.launcher) {
         if (running && installed && !emergency) {
-            DWORD e = install(TRUE);
-            for (unsigned i = 0; !e && i < component_count; ++i)
-                e = install_component_slot(i, TRUE);
-            if (e && !error_code)
+            DWORD e = block_takeover();
+            if (e) {
                 error_code = e;
+                status("cleanup_required", "blocking_not_confirmed");
+                if (exit_snapshot().fault == EXIT_BOTH_FAILED)
+                    ClaudeTakeoverStop(&takeover);
+                cowork_stop_error = cowork_finish(TRUE);
+                goto release;
+            }
             status("blocking", reason);
         }
+        if (running) {
+            DWORD e = ClaudeTakeoverStop(&takeover);
+            cowork_stop_error = cowork_finish(TRUE);
+            if (e) {
+                error_code = e;
+                status("cleanup_required", "takeover_exit_unconfirmed");
+                goto release;
+            }
+        }
         ClaudeTakeoverRelease(&takeover);
+        if (running) {
+            takeover.root_pid = 0;
+            DWORD check_error;
+            const char *pending = confirm_takeover_exit(TAKEOVER_EXIT_QUIET_MS, &check_error);
+            if (pending) {
+                error_code = check_error;
+                status("cleanup_required", pending);
+                goto release;
+            }
+        }
     }
 #endif
     if (job && active_processes()) {
@@ -3178,15 +3604,13 @@ finish:
         status("cleanup_required", reason);
         goto release;
     }
+    DWORD dns_stop_error = 0;
     if (system_dns_enabled && !recover && dns_guard.count) {
 #ifdef PH_CLAUDE_TAKEOVER
-        if (current_user && app_ids[0]) {
-            takeover.root_pid = 0;
-            if (any_existing()) {
-                error_code = ERROR_BUSY;
-                status("cleanup_required", "takeover_application_still_running");
-                goto release;
-            }
+        if (current_user && !running && app_ids[0] && any_existing()) {
+            error_code = ERROR_BUSY;
+            status("cleanup_required", "takeover_application_still_running");
+            goto release;
         }
 #endif
         if (user_identity && account.created && SessionAccountAlive(&account)) {
@@ -3194,12 +3618,28 @@ finish:
             status("cleanup_required", "dns_restore_pending");
             goto release;
         }
-        DWORD e = stop_dns_watch();
-        if (e) {
-            error_code = e;
-            status("cleanup_required", "dns_restore_pending");
+        dns_stop_error = stop_dns_watch();
+    }
+#ifdef PH_CLAUDE_TAKEOVER
+    if (current_user && running) {
+        DWORD check_error;
+        const char *pending = confirm_takeover_exit(0, &check_error);
+        if (pending) {
+            error_code = check_error;
+            status("cleanup_required", pending);
             goto release;
         }
+        // Recheck after the quiet period. A service restart gets one more
+        // verified stop. Never turn a service warning into a Claude lockout.
+        cowork_stop_error = cowork_finish(FALSE);
+        if (cowork_stop_error == ERROR_BUSY || cowork_stop_error == ERROR_RETRY)
+            cowork_stop_error = cowork_finish(TRUE);
+    }
+#endif
+    if (dns_stop_error) {
+        error_code = dns_stop_error;
+        status("cleanup_required", "dns_restore_pending");
+        goto release;
     }
     if (engine && installed && !recover) {
         DWORD e = remove_owned();
@@ -3265,6 +3705,8 @@ release:
     }
     if (exit_alarm)
         CloseHandle(exit_alarm);
+    if (probe_now)
+        CloseHandle(probe_now);
     if (stop_checks)
         CloseHandle(stop_checks);
     if (job)

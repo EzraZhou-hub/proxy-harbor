@@ -38,6 +38,51 @@ func TestInvalidOrStaleSessionNeverReportsMonitoring(t *testing.T) {
 		t.Fatal("Corrupt status accepted")
 	}
 }
+
+func TestCoworkStopWarningDoesNotRequireSessionRecovery(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"state":"stopped","reason":"user_stopped","filterCount":0,"coworkStopError":1307}`)
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := readSessionState(dir)
+	if s.State != "stopped" || s.CoworkStopError != 1307 || s.Reason != "user_stopped" {
+		t.Fatalf("service warning must not block the next session: %+v", s)
+	}
+}
+
+func TestHoldingSessionRemainsActiveAndCanBeStopped(t *testing.T) {
+	created, err := currentCreation()
+	if err != nil {
+		t.Skip("Windows process identity check")
+	}
+	base := t.TempDir()
+	dir := filepath.Join(base, "sessions", "11111111-1111-1111-1111-111111111111")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(domain.ManagedSession{
+		State: "holding", Reason: "takeover_resume_not_found", FilterCount: 18,
+		GuardianPID: uint32(os.Getpid()), GuardianCreated: created,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := New(base)
+	if got := r.Refresh(); got.State != "holding" || got.Directory != dir {
+		t.Fatalf("Holding session is not active: %+v", got)
+	}
+	if _, err := r.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if stop, err := os.ReadFile(filepath.Join(dir, "stop")); err != nil || string(stop) != "stop\n" {
+		t.Fatalf("Stop request was not written: %q, %v", stop, err)
+	}
+}
 func TestUnverifiedHelperCannotCreateSession(t *testing.T) {
 	dir := t.TempDir()
 	helper := filepath.Join(dir, "unverified.exe")

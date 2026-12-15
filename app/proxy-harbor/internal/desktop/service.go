@@ -25,7 +25,7 @@ func (s *DesktopService) ManagedStatus() domain.ManagedSession {
 		status.Available = false
 		status.TakeoverAvailable = false
 		switch status.State {
-		case "monitoring", "preparing", "blocking":
+		case "monitoring", "preparing", "blocking", "holding":
 			status.State, status.Reason = "unavailable", "desktop_locked"
 		}
 		status.Detail = desktopSessionRequired

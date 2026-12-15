@@ -68,8 +68,72 @@ func TestGuardianCoversComponentImages(t *testing.T) {
 	// Emergency coverage must reach component slots too, so the
 	// loopback exception disappears for children when the session is
 	// being torn down after a fault.
-	requireContains(t, guardian, "install_component_slot(i, TRUE)",
+	requireContains(t, guardian, "for (unsigned r = BASE_RULES; !error && r < rule_limit(); ++r)",
 		"emergency block must be installed for component images")
+}
+
+func TestCoworkServiceLifecycle(t *testing.T) {
+	guardian := nativeSource(t, "guardian.c")
+	service := nativeSource(t, "cowork.h")
+	for _, needle := range []string{
+		"image - image_count != cowork_index", "cowork_finish(TRUE)", "cowork_finish(FALSE)",
+		"cowork_stop_error", "cowork-service.json", "cowork_residual(cowork_path)",
+	} {
+		requireContains(t, guardian, needle, "confirm service cleanup and preserve old recovery records")
+	}
+	for _, forbidden := range []string{"cowork_watch(", "cover_child(cowork_path", "SYNCHRONIZE"} {
+		if (forbidden != "SYNCHRONIZE" && strings.Contains(guardian, forbidden)) || strings.Contains(service, forbidden) {
+			t.Fatalf("Cowork must not gate launch or require process synchronization rights: %s", forbidden)
+		}
+	}
+	for _, needle := range []string{
+		"CoworkVMService", "SERVICE_WIN32_OWN_PROCESS", "SERVICE_PKG_SERVICE", "QueryServiceStatusEx",
+		"QueryFullProcessImageNameW", "check.pid != result->pid", "SERVICE_CONTROL_STOP",
+		"error != ERROR_ACCESS_DENIED", "QueryServiceConfigW", "cowork_snapshot(expected, result->pid)",
+		"check.runtime_type != result->runtime_type", "cowork_command_matches",
+	} {
+		requireContains(t, service, needle, "check service and live process before requesting stop")
+	}
+	for _, api := range []string{"ChangeServiceConfig", "DeleteService", "TerminateProcess", "StartService"} {
+		if strings.Contains(service, api) {
+			t.Fatalf("Cowork cleanup must only request a normal service stop: %s", api)
+		}
+	}
+}
+
+func TestCoworkUsesInstalledFileIdentity(t *testing.T) {
+	service := nativeSource(t, "cowork.h")
+	msix := nativeSource(t, "claude_msix.c")
+	for _, needle := range []string{
+		"ClaudeMSIXSameInstalledImage(path, expected)", "live_file_id",
+		"cowork_process(process, expected, &by_id)", "cowork_process(process, expected, NULL)",
+		"cowork_matches(image, expected)",
+	} {
+		requireContains(t, service, needle, "use the same MSIX identity for service stop, configuration and residual checks")
+	}
+	for _, needle := range []string{"FileIdInfo", "a.VolumeSerialNumber == b.VolumeSerialNumber", "!memcmp(&a.FileId, &b.FileId"} {
+		requireContains(t, msix, needle, "a redirected package path must identify the same volume and file")
+	}
+}
+
+func TestJobSupervisionWithoutDebugger(t *testing.T) {
+	worker := nativeSource(t, "claude_takeover.c")
+	guardian := nativeSource(t, "guardian.c")
+	for _, api := range []string{"DEBUG_PROCESS", "DEBUG_ONLY_THIS_PROCESS", "DebugActiveProcess", "WaitForDebugEvent", "ContinueDebugEvent", "request_coverage"} {
+		if strings.Contains(worker, api) || strings.Contains(guardian, api) {
+			t.Fatalf("child startup must remain independent of debugger or approval events: %s", api)
+		}
+	}
+	for _, needle := range []string{
+		"JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", "AssignProcessToJobObject", "JobObjectAssociateCompletionPortInformation",
+		"JOB_OBJECT_MSG_NEW_PROCESS", "JobObjectBasicProcessIdList", "IsProcessInJob(process, state->job",
+		"same_user_session(state, process)", "WaitForSingleObject(process, 50) == WAIT_OBJECT_0",
+	} {
+		requireContains(t, worker, needle, "use Job notifications and verify live members")
+	}
+	for _, needle := range []string{"takeover.job_changed", "component_scan_due = 0", "component_scan_due = GetTickCount64() +", "ClaudeTakeoverScan(&takeover, directory, cover_child)"} {
+		requireContains(t, guardian, needle, "trigger scans on notification and independently on a timer")
+	}
 }
 
 func TestSystemDNSGuardCoversDirectEgressPorts(t *testing.T) {

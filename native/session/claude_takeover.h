@@ -12,7 +12,7 @@ typedef struct {
 typedef struct {
     CLAUDE_TAKEOVER_IDENTITY identity;
     FWP_BYTE_BLOB app_id;
-    HANDLE journal, parent, launcher, pipe, root;
+    HANDLE journal, parent, launcher, pipe, root, job, job_changed;
     const wchar_t *image, *package;
     DWORD root_pid, session;
     const char *prepare_stage;
@@ -21,10 +21,15 @@ typedef struct {
 DWORD ClaudeTakeoverBind(CLAUDE_TAKEOVER *state, const wchar_t *record, const wchar_t *image,
                          const wchar_t *package, HANDLE parent);
 DWORD ClaudeTakeoverRead(CLAUDE_TAKEOVER *state, const wchar_t *record);
-DWORD ClaudeTakeoverFind(CLAUDE_TAKEOVER *state, BOOL restart, BOOL *active);
+DWORD ClaudeTakeoverFind(CLAUDE_TAKEOVER *state, BOOL restart, BOOL *active,
+                         DWORD (*on_active)(HANDLE));
 DWORD ClaudeTakeoverPrepare(CLAUDE_TAKEOVER *state, const wchar_t *folder, unsigned proxy_port);
 DWORD ClaudeTakeoverResume(CLAUDE_TAKEOVER *state);
 DWORD ClaudeTakeoverHealth(CLAUDE_TAKEOVER *state);
+DWORD ClaudeTakeoverScan(CLAUDE_TAKEOVER *state, const wchar_t *folder,
+                         DWORD (*cover)(const wchar_t *, BOOL *));
+DWORD ClaudeTakeoverSuccessor(CLAUDE_TAKEOVER *state, HANDLE *successor);
+DWORD ClaudeTakeoverStop(CLAUDE_TAKEOVER *state);
 BOOL ClaudeTakeoverCovered(CLAUDE_TAKEOVER *state, HANDLE process);
 DWORD ClaudeTakeoverWorker(CLAUDE_TAKEOVER *state, const wchar_t *folder, DWORD parent, unsigned proxy_port);
 void ClaudeTakeoverRelease(CLAUDE_TAKEOVER *state);
