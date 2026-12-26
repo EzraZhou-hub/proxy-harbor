@@ -72,6 +72,26 @@ func TestGuardianCoversComponentImages(t *testing.T) {
 		"emergency block must be installed for component images")
 }
 
+func TestRetiredComponentRecovery(t *testing.T) {
+	guardian := nativeSource(t, "guardian.c")
+	for _, fragment := range []string{
+		"current_user && (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND)",
+		"retired_component_id(component_paths[index], &reconstructed_ids[index])",
+		"BOOL match = owned(filter, slot, r);",
+		"if (!owned(f, slot, r))",
+	} {
+		requireContains(t, guardian, fragment, "missing components must retain their slot and identity checks")
+	}
+	check := strings.Index(guardian, "error_code = verify_retired_components();")
+	remove := strings.Index(guardian, "error_code = SystemDNSRemove(&dns_guard);")
+	if check < 0 || remove <= check {
+		t.Fatal("reconstructed identities must be verified before DNS cleanup")
+	}
+	if strings.Count(guardian, "retired_component_id(") != 2 {
+		t.Fatal("retired image fallback must remain confined to journal loading")
+	}
+}
+
 func TestCoworkServiceLifecycle(t *testing.T) {
 	guardian := nativeSource(t, "guardian.c")
 	service := nativeSource(t, "cowork.h")

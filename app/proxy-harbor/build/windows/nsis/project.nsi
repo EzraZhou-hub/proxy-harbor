@@ -70,6 +70,7 @@ ManifestDPIAware true
 
 !define MUI_ICON "..\icon.ico"
 !define MUI_UNICON "..\icon.ico"
+!define SHORTCUT_ICON "proxy-harbor-${INFO_PRODUCTVERSION}.ico"
 # !define MUI_WELCOMEFINISHPAGE_BITMAP "resources\leftimage.bmp" #Include this to add a bitmap on the left side of the Welcome Page. Must be a size of 164x314
 !define MUI_FINISHPAGE_NOAUTOCLOSE # Wait on the INSTFILES page so the user can take a look into the details of the installation steps
 !define MUI_ABORTWARNING # This will warn the user if they exit from the installer.
@@ -111,8 +112,12 @@ Section
     File "${ARG_PROXY_HARBOR_BIN}\proxy-harbor-guardian.exe"
     File "${ARG_PROXY_HARBOR_BIN}\proxy-harbor-session-inventory.exe"
 
-    CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
-    CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    ; A new icon path prevents Explorer reusing the previous shortcut icon.
+    File "/oname=${SHORTCUT_ICON}" "..\icon.ico"
+    CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}" "" "$INSTDIR\${SHORTCUT_ICON}" 0
+    CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}" "" "$INSTDIR\${SHORTCUT_ICON}" 0
+    System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x5, w "$DESKTOP\${INFO_PRODUCTNAME}.lnk", p 0)'
+    System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x5, w "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk", p 0)'
 
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols
@@ -161,6 +166,7 @@ Section "uninstall"
     ${EndIf}
     Delete "$INSTDIR\proxy-harbor-guardian.exe"
     Delete "$INSTDIR\proxy-harbor-session-inventory.exe"
+    Delete "$INSTDIR\${SHORTCUT_ICON}"
 
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "proxy-harbor"
 

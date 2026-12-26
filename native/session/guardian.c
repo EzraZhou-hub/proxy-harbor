@@ -76,6 +76,7 @@ static FWP_BYTE_BLOB *app_ids[MAX_IMAGES];
 static UINT64 filter_ids[(MAX_IMAGES + MAX_COMPONENTS) * MAX_SESSION_RULES];
 static unsigned installed;
 static FWP_BYTE_BLOB *component_app_ids[MAX_COMPONENTS];
+static FWP_BYTE_BLOB *reconstructed_ids[MAX_COMPONENTS];
 static wchar_t component_paths[MAX_COMPONENTS][1024];
 static unsigned component_count;
 // Legacy 1.4.5 recovery only. New sessions never register a service filter.
@@ -689,6 +690,39 @@ static DWORD record_components(void) {
         error = ERROR_WRITE_FAULT;
     return error;
 }
+// Only for retired images in the recovery journal. A package update can
+// remove the entire version directory. Derive the expected device path
+// independently of the filter; owned() still compares the exact blob.
+static DWORD retired_component_id(const wchar_t *path, FWP_BYTE_BLOB **out) {
+    if (!((path[0] >= L'A' && path[0] <= L'Z') ||
+          (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\' || !path[3] ||
+        wcspbrk(path + 2, L":/*?\"<>|") || wcsstr(path, L"\\\\") ||
+        wcsstr(path, L"\\.\\") || wcsstr(path, L"\\..\\"))
+        return ERROR_INVALID_NAME;
+    wchar_t drive[] = {path[0], L':', 0}, device[1024];
+    if (!QueryDosDeviceW(drive, device, ARRAYSIZE(device)))
+        return GetLastError();
+    const wchar_t prefix[] = L"\\Device\\HarddiskVolume";
+    if (_wcsnicmp(device, prefix, ARRAYSIZE(prefix) - 1))
+        return ERROR_INVALID_DRIVE;
+    size_t length = wcslen(device) + wcslen(path + 2);
+    UINT32 bytes = (UINT32)((length + 1) * sizeof(wchar_t));
+    FWP_BYTE_BLOB *id = LocalAlloc(LPTR, sizeof(*id) + bytes);
+    if (!id)
+        return ERROR_OUTOFMEMORY;
+    id->size = bytes;
+    id->data = (BYTE *)(id + 1);
+    wchar_t *native = (wchar_t *)id->data;
+    wcscpy_s(native, length + 1, device);
+    wcscat_s(native, length + 1, path + 2);
+    if (CharLowerBuffW(native, (DWORD)length) != length) {
+        LocalFree(id);
+        return ERROR_INVALID_DATA;
+    }
+    *out = id;
+    return 0;
+}
 static DWORD load_components(void) {
     wchar_t path[1200];
     path_for(path, 1200, L"component-rules.txt");
@@ -727,11 +761,41 @@ static DWORD load_components(void) {
         wcscpy_s(component_paths[index], 1024, line);
         error = FwpmGetAppIdFromFileName0(component_paths[index],
                                           &component_app_ids[index]);
+        if (current_user && (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND)) {
+            error = retired_component_id(component_paths[index], &reconstructed_ids[index]);
+            if (!error)
+                component_app_ids[index] = reconstructed_ids[index];
+        }
         if (!error)
             ++component_count;
     }
+    if (!error && ferror(file))
+        error = ERROR_READ_FAULT;
     fclose(file);
     return error;
+}
+// Check inferred identities before removing even the DNS guard. The
+// deletion transaction checks ownership again, including the user SID.
+static DWORD verify_retired_components(void) {
+    for (unsigned i = 0; i < component_count; ++i) {
+        if (!reconstructed_ids[i])
+            continue;
+        unsigned slot = image_count + i;
+        for (unsigned r = 0; r < rule_limit(); ++r) {
+            GUID key = image_rule_key(slot, r);
+            FWPM_FILTER0 *filter = NULL;
+            DWORD error = FwpmFilterGetByKey0(engine, &key, &filter);
+            if (error == FWP_E_FILTER_NOT_FOUND)
+                continue;
+            if (error)
+                return error;
+            BOOL match = owned(filter, slot, r);
+            FwpmFreeMemory0((void **)&filter);
+            if (!match)
+                return ERROR_INVALID_OWNER;
+        }
+    }
+    return 0;
 }
 static DWORD install_component_slot(unsigned index, unsigned start, unsigned end) {
     DWORD e = FwpmTransactionBegin0(engine, 0);
@@ -3071,8 +3135,10 @@ int wmain(int argc, wchar_t **argv) {
     if (recover) {
         if (current_user) {
             error_code = load_components();
-            if (error_code)
+            if (error_code) {
+                reason = "component_recovery_unverified";
                 goto finish;
+            }
         }
         for (unsigned i = 0; i < image_count + component_count; ++i)
             for (unsigned r = 0; r < rule_limit(); ++r) {
@@ -3149,6 +3215,13 @@ int wmain(int argc, wchar_t **argv) {
                 goto finish;
         }
         error_code = load_events_previous();
+        if (!error_code && current_user) {
+            error_code = verify_retired_components();
+            if (error_code) {
+                reason = "component_recovery_unverified";
+                goto finish;
+            }
+        }
 #ifdef PH_CLAUDE_TAKEOVER
         if (!error_code && current_user && installed && cowork_index != UINT_MAX) {
             // An untrusted recovery file alone cannot authorize a service stop.
@@ -3724,7 +3797,9 @@ release:
         if (app_ids[i] && !current_user)
             FwpmFreeMemory0((void **)&app_ids[i]);
     for (unsigned i = 0; i < component_count; ++i)
-        if (component_app_ids[i])
+        if (reconstructed_ids[i])
+            LocalFree(reconstructed_ids[i]);
+        else if (component_app_ids[i])
             FwpmFreeMemory0((void **)&component_app_ids[i]);
     if (engine)
         FwpmEngineClose0(engine);

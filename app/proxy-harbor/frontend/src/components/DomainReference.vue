@@ -6,10 +6,10 @@ const count = catalog.groups.reduce((sum, group) => sum + group.domains.length, 
 <template>
   <details class="panel detail-panel domain-reference">
     <summary>Claude Code 候选域名（{{ count }} 个）</summary>
-    <p class="muted-copy">来源：{{ catalog.sourceDocument }} · {{ catalog.extractedOn }}。这是参考清单，未记录客户端实际访问。第三方域名也可能被其他应用使用。</p>
+    <p class="muted-copy">清单来自 {{ catalog.sourceDocument }}（{{ catalog.extractedOn }}），仅供参考。此处未记录实际访问，第三方域名也可能由其他应用使用。</p>
     <div class="domain-groups">
       <div v-for="group in catalog.groups" :key="group.name">
-        <h4>{{ group.name }}</h4>
+        <h3>{{ group.name }}</h3>
         <ul><li v-for="domain in group.domains" :key="domain"><code>{{ domain }}</code></li></ul>
       </div>
     </div>
@@ -19,7 +19,7 @@ const count = catalog.groups.reduce((sum, group) => sum + group.domains.length, 
 
 <style scoped>
 .domain-reference p { max-width: 42em; margin-top: 12px; }
-.domain-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 18px; margin-top: 18px; }
-ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.65; }
-code { overflow-wrap: anywhere; }
+.domain-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 24px; margin-block: 24px; }
+ul { margin: 8px 0 0; padding: 0; list-style: none; line-height: 1.8; }
+code { font-size: var(--small); color: var(--muted); }
 </style>

@@ -1,12 +1,12 @@
 {
 	"fixed": {
-		"file_version": "1.4.5",
-		"product_version": "1.4.5"
+		"file_version": "1.5.0",
+		"product_version": "1.5.0"
 	},
 	"info": {
 		"0409": {
-			"FileVersion": "1.4.5",
-			"ProductVersion": "1.4.5",
+			"FileVersion": "1.5.0",
+			"ProductVersion": "1.5.0",
 			"CompanyName": "Proxy Harbor",
 			"FileDescription": "Claude Desktop 固定出口会话保护",
 			"LegalCopyright": "",

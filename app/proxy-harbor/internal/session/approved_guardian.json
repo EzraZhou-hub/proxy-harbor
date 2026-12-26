@@ -6,11 +6,11 @@
   "quarantined": false,
   "scope": "Windows x64 PH8 current-user Claude takeover through existing v2rayN HTTP and TUN, image plus SID WFP rules. CoworkVMService is checked only during shutdown. PH6 dedicated HTTPS and legacy session recovery retained. Claude runtime acceptance is pending.",
   "evidenceBundle": "",
-  "guardianSha256": "262267e41a7f7b0abff9120f71a53e11e926cd9a90882c02b1e8506d02c0d40e",
+  "guardianSha256": "cf717cbf37270159e67b198d4224bf71adfd26382d42ceeddb16ff407c85c69a",
   "sourceHashes": [
     {
       "path": "native/session/guardian.c",
-      "sha256": "5347d86e7ef98801cad9c715146cc82390ef4c71cf9c635ff69b655d87848849"
+      "sha256": "ae7f0a86d9b9c0933b43d90970421a9584b8f7a5c8ce7f292299a4ce29163a36"
     },
     {
       "path": "native/session/account.c",
@@ -65,6 +65,6 @@
       "sha256": "a7267987b93749da34018e1ddfdc0d9c40fd1c6470b0f51a6f70c0a07374db29"
     }
   ],
-  "verification": "windows_x64_compiled_exit_only_live_cowork_file_id_readonly_mock_stop_and_residual_filter_structure_dual_endpoint_fixture; service_stop_claude_restart_and_wfp_runtime_pending",
-  "releaseEvidence": "docs/current-requirements.md"
+  "verification": "windows_x64_retired_component_id_fixture_and_existing_session_recovery_inventory_empty; claude_restart_and_live_update_protection_pending",
+  "releaseEvidence": "docs/msix-update-recovery.md"
 }

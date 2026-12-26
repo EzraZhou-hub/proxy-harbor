@@ -513,6 +513,7 @@ var reasonText = map[string]string{
 	"takeover_exit_unconfirmed":          "无法确认 Claude 及其相关进程已全部退出，已保留现有网络限制。请从系统托盘完全退出 Claude，点击「核对并恢复限制」，再从 Proxy Harbor 重新打开。",
 	"takeover_exit_requires_recovery":    "Claude 主进程已退出，网络阻断仍然保留。请确认 Claude 已从系统托盘完全退出，然后点击「核对并恢复限制」，再从 Proxy Harbor 重新打开。",
 	"takeover_recovery_waiting":          "仍检测到 Claude，或无法确认它已完全退出。请从系统托盘完全退出 Claude，再点击「核对并恢复限制」。",
+	"component_recovery_unverified":       "无法核对上次会话的程序路径或规则归属，已保留限制。请确认程序所在磁盘可用，完全退出 Claude 后再点击「核对并恢复限制」。",
 	"user_stopped":                       "本次应用已关闭，会话规则已清理。",
 	"application_exited":                 "本次应用已经退出，会话规则已清理。",
 	"desktop_exited":                     "桌面管理程序退出，守护程序已结束本次应用。",

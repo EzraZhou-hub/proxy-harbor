@@ -196,12 +196,15 @@ tasks:
     dir: build
     sources:
       - "appicon.png"
-      - "appicon.icon"
+      - "appicon.icon/**/*"
     generates:
       - "darwin/icons.icns"
+      - "darwin/dmg-file-icon.icns"
+      - "tray.ico"
       - "windows/icon.ico"
     cmds:
-      - wails3 generate icons -input appicon.png -macfilename darwin/icons.icns -windowsfilename windows/icon.ico -iconcomposerinput appicon.icon -macassetdir darwin
+      - wails3 generate icons -input appicon.png -sizes 64,48,40,32,24,20,16 -macfilename darwin/dmg-file-icon.icns -windowsfilename tray.ico
+      - wails3 generate icons -input appicon.png -sizes 256,128,96,64,48,40,32,24,20,16 -macfilename darwin/icons.icns -windowsfilename windows/icon.ico -iconcomposerinput appicon.icon -macassetdir darwin
 
   dev:frontend:
     summary: Runs the frontend in development mode

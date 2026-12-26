@@ -14,7 +14,7 @@ import (
 	"proxyharbor/internal/session"
 )
 
-// trayIcon is the notification-area image: shield glyph in 16-64 px frames.
+// trayIcon contains 16–64 px frames of the desktop icon for the notification area.
 //
 //go:embed build/tray.ico
 var trayIcon []byte

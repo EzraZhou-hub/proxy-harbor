@@ -1,0 +1,212 @@
+/*
+ * iOS 26 外观（可选）· 在 <html> 上加 data-fd-look="ios26" 启用，去掉就是原来的样子。
+ * 排在 tokens、components、patterns、widgets 之后引入；每条规则都以这个属性为前提。
+ * 只改三样：浮动胶囊标签栏（手机上向下滚动时收成圆按钮，由 interactions.js 驱动）、栏上的玻璃按钮、更大的圆角。
+ * 不做玻璃折射：网页要靠 SVG 滤镜，iPhone 上的 Safari 不能把它用在背景模糊里。
+ * 顺序：圆角与度量 → 标签栏 → 导航栏与弹层按钮 → 偏好兜底
+ */
+
+/* ---------- 圆角与度量 ---------- */
+[data-fd-look="ios26"],
+[data-fd-look="ios26"] [data-fd-theme] {
+  --fd-radius-control: .875rem;
+  --fd-radius-group: 1.625rem;
+  --fd-radius-large: 2.125rem;
+  --fd-radius-sheet: 2.375rem;
+  --fd-radius-widget: 1.75rem;
+  --fd-radius-menu: 1.625rem;
+  --fd-float-h: 3.875rem;  /* 浮动标签栏的高度，收起后也是圆按钮的直径 */
+  /* 离屏幕底边的距离：有横条指示器的机型贴着安全区略低一点，和系统一致 */
+  --fd-float-inset: max(1.3125rem, calc(env(safe-area-inset-bottom, 0px) - .75rem));
+}
+
+[data-fd-look="ios26"] .fd-segmented,
+[data-fd-look="ios26"] .fd-segmented span,
+[data-fd-look="ios26"] .fd-segmented::before { border-radius: var(--fd-radius-pill); }
+[data-fd-look="ios26"] .fd-search__field {
+  min-block-size: 2.75rem;
+  padding-inline: .875rem;
+  border-radius: var(--fd-radius-pill);
+}
+[data-fd-look="ios26"] .fd-banner { border-radius: var(--fd-radius-group); }
+[data-fd-look="ios26"] .fd-alert { border-radius: 2rem; }
+[data-fd-look="ios26"] .fd-actions { border-radius: var(--fd-radius-group); }
+[data-fd-look="ios26"] .fd-menu__item { border-radius: calc(var(--fd-radius-menu) - .375rem); }
+
+/* ---------- 标签栏：浮在内容上的玻璃胶囊；加 .fd-tabbar--bar 的保持原样 ---------- */
+[data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar) {
+  --fd-tabbar-hide-gap: calc(var(--fd-float-inset) + 2.5rem);
+  /* 起始边固定、只改宽度，收起时才能原地缩成起始侧的圆按钮 */
+  inset-inline: max(1.3125rem, env(safe-area-inset-left, 0px), calc(50% - 12.5rem)) auto;
+  inset-block-end: var(--fd-float-inset);
+  display: flex;
+  inline-size: min(calc(100% - 2.625rem), 25rem);
+  block-size: var(--fd-float-h);
+  margin: 0;
+  padding: .25rem;
+  border-radius: var(--fd-radius-pill);
+  /* 叠两层玻璃色（约八成不透明）：深色内容滑到下面时标签文字仍读得清 */
+  background: linear-gradient(var(--fd-glass-bg) 0 0) var(--fd-glass-bg);
+  -webkit-backdrop-filter: var(--fd-glass-filter);
+  backdrop-filter: var(--fd-glass-filter);
+  box-shadow: var(--fd-glass-edge), var(--fd-shadow-2);
+  transition:
+    translate var(--fd-dur-push) var(--fd-ease-push),
+    inline-size var(--fd-dur-spring) var(--fd-spring);
+}
+[data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)::before {
+  content: "";
+  position: absolute;
+  inset-block: .25rem;
+  inset-inline-start: .25rem;
+  inline-size: calc((100% - .5rem) / var(--fd-tab-n, 4));
+  border-radius: var(--fd-radius-pill);
+  background: var(--fd-fill);
+  translate: calc(var(--fd-tab-i, 0) * 100%) 0;
+  transition:
+    translate var(--fd-dur-spring) var(--fd-spring),
+    inline-size var(--fd-dur-spring) var(--fd-spring);
+}
+[data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar):dir(rtl)::before { translate: calc(var(--fd-tab-i, 0) * -100%) 0; }
+[data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar) .fd-tabbar__item {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  border-radius: var(--fd-radius-pill);
+  color: var(--fd-text);
+  transition:
+    flex-grow var(--fd-dur-spring) var(--fd-spring),
+    opacity var(--fd-dur-2) var(--fd-ease-out);
+}
+[data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar) .fd-tabbar__item:is([aria-selected="true"], [aria-current="page"]) { color: var(--fd-tint-text); }
+
+/* 收起：只剩当前标签的图标。其余标签留在可访问树里，读屏仍能直接切换 */
+@media (max-width: 47.99rem) {
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)[data-minimized] { inline-size: var(--fd-float-h); }
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)[data-minimized]::before { inline-size: calc(100% - .5rem); translate: 0 0; }
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)[data-minimized] .fd-tabbar__item:not([aria-selected="true"], [aria-current="page"]) {
+    flex-grow: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+  /* 文字退出排版，图标才能在圆里居中 */
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)[data-minimized] .fd-tabbar__item > span:not(.fd-tabbar__badge) {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)[data-minimized] .fd-tabbar__badge { inset-block-start: .375rem; }
+}
+
+[data-fd-look="ios26"] .fd-app:has(> .fd-tabbar:not(.fd-tabbar--bar)) {
+  --fd-screen-pb: calc(var(--fd-float-inset) + var(--fd-float-h) + .5rem);
+}
+
+/* ---------- 栏上的按钮：一组一块玻璃，图标和文字用正文色 ---------- */
+[data-fd-look="ios26"] .fd-navbar__leading:has(> :not([hidden])),
+[data-fd-look="ios26"] .fd-navbar__trailing:has(> :not([hidden])),
+[data-fd-look="ios26"] .fd-navbar__bar > .fd-navbar__back,
+[data-fd-look="ios26"] .fd-sheet__header .fd-bar-button {
+  border-radius: var(--fd-radius-pill);
+  background: var(--fd-glass-bg);
+  -webkit-backdrop-filter: var(--fd-glass-filter);
+  backdrop-filter: var(--fd-glass-filter);
+  box-shadow: var(--fd-glass-edge), var(--fd-shadow-1);
+}
+[data-fd-look="ios26"] .fd-navbar__leading,
+[data-fd-look="ios26"] .fd-navbar__trailing { gap: 0; }
+[data-fd-look="ios26"] .fd-navbar__bar .fd-bar-button,
+[data-fd-look="ios26"] .fd-navbar__bar .fd-navbar__back,
+[data-fd-look="ios26"] .fd-sheet__header .fd-bar-button { color: var(--fd-text); }
+[data-fd-look="ios26"] .fd-sheet__header .fd-bar-button { padding-inline: var(--fd-space-4); }
+/* 主要操作（完成、发送）：整块填强调色 */
+[data-fd-look="ios26"] .fd-navbar__bar .fd-bar-button--bold,
+[data-fd-look="ios26"] .fd-sheet__header .fd-bar-button--bold {
+  padding-inline: var(--fd-space-4);
+  background: var(--fd-tint);
+  color: var(--fd-on-tint);
+}
+[data-fd-look="ios26"] .fd-sheet__header { padding: 1rem 1rem .25rem; }
+
+/* 返回按钮只画箭头；上一级的名字仍在文档里，读屏照样念得出 */
+[data-fd-look="ios26"] .fd-navbar__back {
+  justify-content: center;
+  margin-inline-start: 0;
+  padding-inline: var(--fd-space-2);
+}
+[data-fd-look="ios26"] .fd-navbar__back .fd-icon { margin: 0; }
+[data-fd-look="ios26"] .fd-navbar__back-label {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 内容滚到栏下时不再铺整条底色和发丝线，而是向下渐隐的模糊边缘 */
+[data-fd-look="ios26"] .fd-navbar[data-scrolled] {
+  background: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+[data-fd-look="ios26"] .fd-navbar::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 -1.5rem;
+  background: linear-gradient(to bottom,
+    var(--fd-page) 20%,
+    color-mix(in srgb, var(--fd-page) 88%, transparent) 55%,
+    color-mix(in srgb, var(--fd-page) 50%, transparent) 78%,
+    transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  -webkit-mask-image: linear-gradient(to bottom, #000000 50%, transparent);
+  mask-image: linear-gradient(to bottom, #000000 50%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--fd-dur-2) var(--fd-ease-out);
+}
+[data-fd-look="ios26"] .fd-navbar[data-scrolled]::before { opacity: 1; }
+
+/* ---------- 偏好兜底 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar) { transition: translate var(--fd-dur-push) var(--fd-ease-push); }
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar)::before,
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar) .fd-tabbar__item { transition: none; }
+}
+
+/* 减少透明度或提高对比度：栏回到实底，和默认外观一样清楚 */
+@media (prefers-reduced-transparency: reduce) {
+  [data-fd-look="ios26"] .fd-navbar::before {
+    inset-block-end: 0;
+    background: var(--fd-page);
+    -webkit-mask-image: none;
+    mask-image: none;
+    box-shadow: 0 var(--fd-hairline) 0 var(--fd-separator);
+  }
+}
+@media (prefers-contrast: more) {
+  [data-fd-look="ios26"] .fd-navbar::before {
+    inset-block-end: 0;
+    background: var(--fd-page);
+    -webkit-mask-image: none;
+    mask-image: none;
+    box-shadow: 0 var(--fd-hairline) 0 var(--fd-separator);
+  }
+  [data-fd-look="ios26"] .fd-navbar__leading:has(> :not([hidden])),
+  [data-fd-look="ios26"] .fd-navbar__trailing:has(> :not([hidden])),
+  [data-fd-look="ios26"] .fd-navbar__bar > .fd-navbar__back,
+  [data-fd-look="ios26"] .fd-sheet__header .fd-bar-button,
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar) { outline: 1px solid var(--fd-control-border); outline-offset: -1px; }
+}
+
+@media (forced-colors: active) {
+  [data-fd-look="ios26"] .fd-tabbar:not(.fd-tabbar--bar),
+  [data-fd-look="ios26"] .fd-navbar__leading:has(> :not([hidden])),
+  [data-fd-look="ios26"] .fd-navbar__trailing:has(> :not([hidden])),
+  [data-fd-look="ios26"] .fd-sheet__header .fd-bar-button { border: 1px solid CanvasText; }
+  [data-fd-look="ios26"] .fd-navbar::before { background: Canvas; -webkit-mask-image: none; mask-image: none; }
+}

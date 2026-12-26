@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Events } from '@wailsio/runtime'
 import Icon from './components/AppIcon.vue'
+import WorkspaceBar from './components/WorkspaceBar.vue'
+import ProxyEditor from './components/ProxyEditor.vue'
 import DomainReference from './components/DomainReference.vue'
 import { backend, type Snapshot, type ProxyProfile, type ManagedSession } from './api'
 import buildInfo from '../../build/windows/info.json'
@@ -11,12 +13,16 @@ const releaseVersion = buildInfo.fixed.product_version
 type Page = 'overview' | 'applications' | 'proxies' | 'diagnostics'
 const page = ref<Page>('overview')
 const navigation = [
- { id: 'overview' as Page, name: '连接概览', icon: 'grid', description: '查看会话状态，管理固定代理出口。' },
- { id: 'applications' as Page, name: '应用管理', icon: 'apps', description: '查看受保护的应用和域名参考。' },
- { id: 'proxies' as Page, name: '代理配置', icon: 'proxy', description: '管理代理配置和可选的 HTTPS 网关。' },
- { id: 'diagnostics' as Page, name: '诊断与日志', icon: 'activity', description: '核对退出原因、出口观测和本机环境。' },
-]
-const currentPage = computed(() => navigation.find(item => item.id === page.value)!)
+ { id: 'overview', name: '连接概览', icon: 'grid' },
+ { id: 'applications', name: '应用管理', icon: 'apps' },
+ { id: 'proxies', name: '代理配置', icon: 'proxy' },
+ { id: 'diagnostics', name: '诊断与日志', icon: 'activity' },
+] as const
+const pageIndex = computed(() => navigation.findIndex(item => item.id === page.value))
+function selectPage(index: number) {
+ if (pageIndex.value === index) window.scrollTo(0, 0)
+ else page.value = navigation[index].id
+}
 const pageHeading = ref<HTMLHeadingElement | null>(null)
 
 async function openSessionDiagnostics() {
@@ -79,10 +85,7 @@ const claudeSession = computed(() => managed.value?.applicationId === 'claude')
 const savedExit = computed(() => snapshot.value?.config.expectedProxyIPv4 ?? '')
 const savedHTTPPort = computed(() => snapshot.value?.config.v2rayNHTTPPort || defaultHTTPPort)
 const networkDirty = computed(() => expectedExit.value !== savedExit.value || httpPort.value !== savedHTTPPort.value)
-const displayedExit = computed(() => managedActive.value
- ? managed.value?.expectedProxyIPv4 || managed.value?.proxyExit || '待核对'
- : savedExit.value || '待保存')
-const displayedHTTPPort = computed(() => managed.value?.v2rayNHTTPPort)
+const activeExit = computed(() => managed.value?.expectedProxyIPv4 || managed.value?.proxyExit || '待核对')
 const claudeStartBlocked = computed(() => !managed.value?.available || statusIssue.value || busy.value ||
  !!managedBusy.value || managedActive.value || needsRecovery.value || cleaningCookies.value ||
  !savedExit.value || networkDirty.value)
@@ -93,10 +96,10 @@ const sessionDescription = computed(() => {
  if (stopRequested.value && status.value !== 'blocking') return '已请求结束会话，正在核对清理状态。'
  if (!managed.value) return '正在读取本机守护程序状态。'
  if (!managed.value.available || status.value !== 'idle') return managed.value.detail
- if (!savedExit.value) return '请保存 v2rayN 节点的固定公网出口 IPv4。'
+ if (!savedExit.value) return '先设置 v2rayN 节点的固定公网 IPv4 和本机端口，再启动保护。'
  if (networkDirty.value) return '有尚未保存的出口设置，请先保存。'
  if (!managed.value.takeoverAvailable) return '当前守护程序未开放 Windows 账户接管。'
- return '请先保存工作并开启 v2rayN 全局模式与 TUN。接管会重启 Claude，结束会话时会一并停止本机的 Cowork 服务。'
+ return '请先保存工作，并开启 v2rayN 全局模式和 TUN。\n接管会重启 Claude，结束会话时会请求停止本机 Cowork 服务。'
 })
 const observedExit = computed(() => managed.value?.exitCheckedAt
  ? managed.value.lastObservedExit || '查询失败'
@@ -162,16 +165,17 @@ watch(page, () => {
  notice.value = ''
  window.scrollTo(0, 0)
 }, { flush: 'post' })
-const proxyDialog = ref<HTMLDialogElement | null>(null)
+const proxyDialog = ref<InstanceType<typeof ProxyEditor>>()
 const proxyEditorOpen = ref(false)
 const pollingPaused = ref(false)
 let stopTrayEvents: (() => void) | undefined
-const form = reactive<ProxyProfile>({ id: '', name: '', protocol: 'http', host: '', port: 7890 })
 const resetConfirmed = ref(false)
 const profiles = computed(() => snapshot.value?.config.profiles ?? [])
 const selected = computed(() => profiles.value.find(item => item.id === snapshot.value?.config.selectedProfileId))
 const gatewaySelected = computed(() => selected.value?.protocol === 'https' && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(selected.value.host))
 async function openExitSetup() {
+ if (busy.value || managedBusy.value) return
+ error.value = ''; notice.value = ''
  editingNetwork.value = true
  page.value = 'overview'
  await nextTick()
@@ -219,32 +223,29 @@ async function run(action: () => Promise<Snapshot>, success = '') {
 }
 async function load() { loading.value = true; await run(() => backend.Snapshot()); loading.value = false }
 function editProxy(profile?: ProxyProfile) {
- if (!proxyDialog.value || proxyDialog.value.open || busy.value) return
+ if (proxyEditorOpen.value || busy.value) return
  error.value = ''; notice.value = ''
- Object.assign(form, profile ?? { id: '', name: '', protocol: 'http', host: '', port: 7890 })
- proxyDialog.value.showModal()
+ proxyDialog.value?.open(profile)
  proxyEditorOpen.value = true
-}
-function closeProxyEditor() {
- if (!busy.value) proxyDialog.value?.close()
-}
-function cancelProxyDialog(event: Event) {
- if (busy.value) event.preventDefault()
 }
 function onProxyDialogClose() {
  proxyEditorOpen.value = false
  error.value = ''
 }
-async function saveProxy() {
+async function saveProxy(profile: ProxyProfile) {
  if (busy.value) return
- await run(() => backend.SaveProxy({ ...form, port: Number(form.port) }), '代理入口已保存，尚未进行连接测试。')
- if (!error.value) closeProxyEditor()
+ await run(() => backend.SaveProxy(profile), '代理入口已保存，尚未进行连接测试。')
+ if (!error.value) {
+  await nextTick()
+  proxyDialog.value?.close()
+ }
 }
 async function saveSessionNetwork() {
  if (!editingNetwork.value || busy.value || managedBusy.value || !networkDirty.value) return
  const ip = expectedExit.value
  await run(() => backend.SaveSessionNetwork(ip, Number(httpPort.value)), '出口设置已保存，下次启动会话时生效。')
  if (!error.value) await closeNetworkEditor()
+ else exitInput.value?.focus()
 }
 async function openConfigDirectory() {
  if (busy.value) return
@@ -292,33 +293,23 @@ onUnmounted(() => {
 
 <template>
  <div class="shell">
-  <aside class="sidebar">
-   <div class="brand">
-    <span class="brand-symbol"><Icon name="shield" :size="23" /></span>
-    <strong>Proxy Harbor</strong>
-   </div>
-   <nav aria-label="主导航">
-    <button v-for="item in navigation" :key="item.id"
-     :class="['nav-item', { active: page === item.id }]"
-     :aria-current="page === item.id ? 'page' : undefined" @click="page = item.id">
-     <Icon :name="item.icon" :size="19" /><span>{{ item.name }}</span>
-    </button>
-   </nav>
-   <div class="sidebar-version"><span>桌面版</span><span class="mono">v{{ releaseVersion }}</span></div>
-  </aside>
+  <WorkspaceBar :items="navigation" :active="pageIndex" @select="selectPage" />
 
   <main>
    <header class="page-heading">
-    <div><h1 ref="pageHeading" tabindex="-1">{{ currentPage.name }}</h1><p>{{ currentPage.description }}</p></div>
-    <button v-if="page === 'proxies'" class="button primary" :disabled="!snapshot || !!snapshot.startup.error || busy" @click="editProxy()">
+    <h1 ref="pageHeading" tabindex="-1">{{ navigation[pageIndex].name }}</h1>
+    <button v-if="page === 'overview' && snapshot && !snapshot.startup.error" class="button glass" @click="openSessionDiagnostics">
+     <Icon name="activity" :size="18" />查看会话诊断<Icon name="arrow" :size="14" />
+    </button>
+    <button v-else-if="page === 'proxies'" class="button primary" :disabled="!snapshot || !!snapshot.startup.error || busy" @click="editProxy()">
      <Icon name="plus" :size="17" />添加代理
     </button>
-    <button v-else-if="page === 'diagnostics'" class="button" :disabled="!snapshot || !!snapshot.startup.error || busy" @click="downloadReport">
+    <button v-else-if="page === 'diagnostics'" class="button glass" :disabled="!snapshot || !!snapshot.startup.error || busy" @click="downloadReport">
      <Icon name="download" :size="17" />导出报告
     </button>
    </header>
 
-   <div v-if="error && !proxyEditorOpen" class="feedback error" role="alert">
+   <div v-if="error && !proxyEditorOpen && !(editingNetwork && page === 'overview')" class="feedback error" role="alert">
     <Icon name="info" /><span>{{ error }}</span>
     <button class="icon-button" aria-label="关闭错误提示" @click="error = ''"><Icon name="close" :size="16" /></button>
    </div>
@@ -353,7 +344,7 @@ onUnmounted(() => {
      <div class="session-intro">
       <header class="session-heading">
        <div class="app-title">
-        <span class="tile-icon session-icon"><Icon name="shield" :size="26" /></span>
+        <Icon name="claude" class="app-mark" :size="40" />
         <h2 id="claude-title">Claude Desktop</h2>
        </div>
        <span class="pill session-status" :data-tone="sessionTone" aria-live="polite">{{ managedLabel }}</span>
@@ -362,66 +353,79 @@ onUnmounted(() => {
       <div class="inline-actions">
        <button v-if="needsRecovery" class="button primary" :disabled="!!managedBusy || !managed?.available"
         @click="managedAction('recover', () => backend.RecoverManagedSession())">
-        <Icon name="refresh" :size="16" />{{ managedBusy === 'recover' ? '正在发起恢复…' : '核对并恢复限制' }}
+        <Icon name="refresh" :size="18" />{{ managedBusy === 'recover' ? '正在发起恢复…' : '核对并恢复限制' }}
        </button>
-       <button v-else-if="managedActive" class="button"
+       <button v-else-if="managedActive" class="button stop-session"
         :disabled="!!managedBusy || stopRequested || status === 'blocking'" @click="managedAction('stop', () => backend.StopManagedApplication())">
-        <Icon name="close" :size="16" />{{ stopRequested || status === 'blocking' ? '正在结束…' : claudeSession ? '结束 Claude 会话' : '结束当前会话' }}
+        <Icon name="stop" :size="17" filled />{{ stopRequested || status === 'blocking' ? '正在结束…' : claudeSession ? '结束 Claude 会话' : '结束当前会话' }}
        </button>
-       <button v-else class="button primary" :disabled="takeoverStartBlocked"
-        @click="managedAction('start', () => backend.StartManagedApplication('claude'))">
-        <Icon name="shield" :size="16" />{{ managedBusy === 'start' ? '正在请求管理员授权…' : '接管并重启 Claude' }}
-       </button>
-       <button v-if="gatewaySelected && !managedActive && !needsRecovery" class="button" :disabled="claudeStartBlocked"
-        @click="managedAction('start', () => backend.StartManagedApplicationWithGateway('claude'))">使用 HTTPS 网关启动</button>
-       <button v-if="!editingNetwork" ref="editNetworkButton"
-        :class="['button', { primary: !savedExit && !managedActive && !needsRecovery }]"
-        aria-controls="fixed-exit-form"
-        :disabled="busy || !!managedBusy" @click="openExitSetup"><Icon name="edit" :size="16" />{{ savedExit ? '修改出口设置' : '配置固定出口' }}</button>
-       <button v-if="managed?.directory && (abnormalStop || status === 'failed')" class="button" @click="openSessionDiagnostics">查看会话诊断</button>
+       <template v-else>
+        <button v-if="!savedExit && !editingNetwork" ref="editNetworkButton" class="button primary" aria-controls="fixed-exit-form"
+         :disabled="busy || !!managedBusy" @click="openExitSetup"><Icon name="edit" :size="17" />配置固定出口</button>
+        <button class="button primary" :disabled="takeoverStartBlocked"
+         @click="managedAction('start', () => backend.StartManagedApplication('claude'))">
+         <Icon name="shield" :size="19" />{{ managedBusy === 'start' ? '正在请求管理员授权…' : '接管并重启 Claude' }}
+        </button>
+        <button v-if="gatewaySelected" class="button" :disabled="claudeStartBlocked"
+         @click="managedAction('start', () => backend.StartManagedApplicationWithGateway('claude'))">使用 HTTPS 网关启动</button>
+       </template>
       </div>
      </div>
-     <dl class="session-metrics">
-      <div><dt><Icon name="globe" :size="16" />{{ managedActive ? '当前会话固定公网 IPv4' : '固定公网 IPv4' }}</dt><dd :class="{ mono: displayedExit.includes('.') }">{{ displayedExit }}</dd></div>
-      <div v-if="managedActive && displayedHTTPPort"><dt><Icon name="proxy" :size="16" />当前会话 HTTP 入口</dt><dd class="mono">127.0.0.1:{{ displayedHTTPPort }}</dd></div>
-      <div v-else><dt><Icon name="proxy" :size="16" />v2rayN 本机入口</dt><dd class="mono">127.0.0.1:{{ savedHTTPPort }}</dd></div>
+     <dl v-if="managedActive" class="session-metrics live-metrics">
+      <div><dt>当前会话固定公网 IPv4</dt><dd class="mono">{{ activeExit }}</dd></div>
+      <div><dt>当前会话 HTTP 入口</dt><dd class="mono">{{ managed?.v2rayNHTTPPort ? '127.0.0.1:' + managed.v2rayNHTTPPort : '待核对' }}</dd></div>
      </dl>
     </section>
 
     <div class="dashboard-grid">
-     <section class="panel panel-body" aria-labelledby="setup-title">
-      <h2 id="setup-title">固定出口配置</h2>
-      <form id="fixed-exit-form" class="exit-form" @submit.prevent="saveSessionNetwork">
-         <label for="expected-exit">固定代理出口 IPv4</label>
-         <input id="expected-exit" ref="exitInput" v-model.trim="expectedExit" class="mono" maxlength="15"
-          autocomplete="off" spellcheck="false" placeholder="节点的公网 IPv4"
-          :readonly="!editingNetwork" :disabled="busy || !!managedBusy" aria-describedby="exit-hint" />
-         <label for="v2rayn-http-port">v2rayN 本机 HTTP 端口</label>
-         <input id="v2rayn-http-port" v-model.number="httpPort" class="mono" type="number" min="1024" max="65535"
-          required :readonly="!editingNetwork" :disabled="busy || !!managedBusy" />
-       <p v-if="editingNetwork" id="exit-hint" class="field-note" :class="{ 'pending-text': networkDirty }">
+     <section class="panel panel-body network-panel" aria-labelledby="setup-title">
+      <div class="section-topline">
+       <h2 id="setup-title">{{ managedActive ? '下次会话配置' : '固定出口配置' }}</h2>
+       <button v-if="!editingNetwork && (savedExit || managedActive || needsRecovery)" ref="editNetworkButton"
+        class="button small tinted" aria-controls="fixed-exit-form" :disabled="busy || !!managedBusy" @click="openExitSetup">
+        <Icon name="edit" :size="16" />{{ savedExit ? '修改出口设置' : '配置固定出口' }}
+       </button>
+      </div>
+      <dl v-if="!editingNetwork" class="saved-metrics" :class="{ 'session-metrics': !managedActive }">
+       <div>
+        <dt><Icon name="globe" :size="22" />固定公网 IPv4</dt>
+        <dd :class="{ mono: savedExit }">{{ savedExit || '尚未设置' }}</dd>
+       </div>
+       <div>
+        <dt><Icon name="proxy" :size="22" />v2rayN 本机入口</dt>
+        <dd class="mono">127.0.0.1:{{ savedHTTPPort }}</dd>
+       </div>
+      </dl>
+      <form v-show="editingNetwork" id="fixed-exit-form" class="exit-form" @submit.prevent="saveSessionNetwork" @keydown.esc="cancelNetworkEdit">
+       <label for="expected-exit">固定代理出口 IPv4</label>
+       <input id="expected-exit" ref="exitInput" v-model.trim="expectedExit" class="mono" maxlength="15"
+        autocomplete="off" spellcheck="false" placeholder="节点的公网 IPv4"
+        :readonly="!editingNetwork" :disabled="busy || !!managedBusy" aria-describedby="exit-hint" />
+       <label for="v2rayn-http-port">v2rayN 本机 HTTP 端口</label>
+       <input id="v2rayn-http-port" v-model.number="httpPort" class="mono" type="number" min="1024" max="65535"
+        required :readonly="!editingNetwork" :disabled="busy || !!managedBusy" />
+       <p id="exit-hint" class="field-note" :class="{ 'pending-text': networkDirty }">
         {{ networkDirty ? '有尚未保存的出口设置。' : '填写代理实际使用的公网出口 IPv4。' }}
         <template v-if="managedActive">本次修改在下次启动会话时生效。</template>
        </p>
-       <p v-else id="exit-hint" class="field-note">
-        本机入口使用 v2rayN 的 HTTP 或混合端口。
-       </p>
-       <div v-if="editingNetwork" class="inline-actions exit-actions">
-        <button class="button primary" type="submit" :disabled="busy || !!managedBusy || !networkDirty">保存出口设置</button>
+       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+       <div class="inline-actions exit-actions">
         <button class="button" type="button" :disabled="busy || !!managedBusy" @click="cancelNetworkEdit">取消</button>
+        <button class="button primary" type="submit" :disabled="busy || !!managedBusy || !networkDirty">{{ busy ? '正在保存…' : '保存出口设置' }}</button>
        </div>
       </form>
+      <p v-if="!editingNetwork" class="network-note"><Icon name="info" :size="17" />本机入口使用 v2rayN 的 HTTP 或混合端口。</p>
      </section>
 
      <section class="panel panel-body" aria-labelledby="scope-title">
       <h2 id="scope-title">会话保护</h2>
       <ul class="scope-list">
-       <li><Icon name="apps" /><div>
+       <li><Icon name="person" /><div>
         <strong>当前 Windows 账户</strong>
-        <p>v2rayN 接管使用原有的 Claude 配置和登录。可选的 HTTPS 网关入口使用独立临时账户。</p>
+        <p>接管沿用原有配置和登录。HTTPS 网关使用独立临时账户。</p>
        </div></li>
-       <li><Icon name="proxy" /><div><strong>固定代理入口</strong><p>接管期间限制 Claude 和已识别子进程直接连接公网。仅在结束保护时请求停止 Cowork 服务，可能中断本机的 Cowork 任务。</p></div></li>
-       <li><Icon name="tray" /><div><strong>收起窗口后继续保护</strong><p>关闭窗口会收起到托盘。彻底退出请使用托盘菜单中的「退出 Proxy Harbor」。</p></div></li>
+       <li><Icon name="lock" /><div><strong>固定代理入口</strong><p>限制 Claude 和已识别子进程直连公网。结束保护可能中断本机 Cowork 任务。</p></div></li>
+       <li><Icon name="tray" /><div><strong>收起窗口后继续保护</strong><p>关闭窗口会收起到托盘。要结束程序，请从托盘菜单选择「退出 Proxy Harbor」。</p></div></li>
        <li><Icon name="globe" /><div><strong>系统 DNS 临时限制</strong><p>启动需管理员授权。保护期间可能影响其他程序的传统 DNS 查询。</p></div></li>
       </ul>
      </section>
@@ -430,28 +434,28 @@ onUnmounted(() => {
 
    <template v-else-if="page === 'applications'">
     <article class="panel app-card">
-     <span class="tile-icon"><Icon name="shield" /></span>
+     <Icon name="claude" class="app-mark" :size="40" />
      <div class="app-details">
       <h2>Claude Desktop</h2>
-      <p class="muted-copy">从「连接概览」启动时，Windows 会查找当前账户安装的官方 Claude Desktop x64。</p>
+      <p class="muted-copy">从「连接概览」启动时，自动查找当前 Windows 账户安装的官方 x64 版本。</p>
      </div>
-     <span class="pill">自动识别</span>
+     <button class="button small tinted" @click="page = 'overview'">前往概览<Icon name="arrow" :size="14" /></button>
     </article>
     <DomainReference />
    </template>
 
    <template v-else-if="page === 'proxies'">
     <section v-if="!profiles.length" class="panel empty-state">
-     <span class="tile-icon"><Icon name="proxy" :size="25" /></span>
+     <Icon name="proxy" :size="44" />
      <h2>还没有保存的代理入口</h2>
      <p>支持 HTTP、HTTPS 和 SOCKS5。保存配置时不发起连接。</p>
     </section>
     <section v-else class="panel proxy-list" aria-label="已保存的代理">
      <article v-for="profile in profiles" :key="profile.id" class="proxy-card">
-      <span class="tile-icon"><Icon name="proxy" :size="22" /></span>
+      <span class="tile-icon" :class="{ selected: selected?.id === profile.id }"><Icon name="proxy" :size="22" :filled="selected?.id === profile.id" /></span>
       <div class="proxy-details">
        <div><h2>{{ profile.name }}</h2><span class="protocol-label">{{ profile.protocol.toUpperCase() }}</span>
-        <span v-if="selected?.id === profile.id" class="pill selected-pill">配置已选中</span></div>
+        <span v-if="selected?.id === profile.id" class="pill selected-pill"><Icon name="check" :size="14" />已选中</span></div>
        <p class="mono">{{ profile.host }}:{{ profile.port }}</p>
       </div>
       <div class="inline-actions">
@@ -476,7 +480,7 @@ onUnmounted(() => {
    <template v-else>
     <section class="panel panel-body">
      <div class="section-topline">
-      <div><h2>{{ claudeSession ? '最近 Claude 会话' : '最近保护会话' }}</h2><p class="muted-copy">{{ sessionDescription }}</p></div>
+      <div><h2>{{ claudeSession ? '最近 Claude 会话' : '最近保护会话' }}</h2><p class="muted-copy">{{ status === 'idle' && !statusIssue ? '暂无会话记录。启动保护后，可在这里查看出口核验和连接限制。' : sessionDescription }}</p></div>
       <span class="pill session-status" :data-tone="sessionTone" aria-live="polite">{{ managedLabel }}</span>
      </div>
      <div class="check-grid">
@@ -535,7 +539,8 @@ onUnmounted(() => {
 
     <section class="panel panel-body">
      <h2>操作日志</h2>
-     <div class="log-list">
+     <p v-if="!snapshot.logs?.length" class="muted-copy">暂无操作记录</p>
+     <div v-else class="log-list">
       <div v-for="(entry, index) in [...(snapshot.logs ?? [])].reverse()" :key="index" class="log-row">
        <time class="mono">{{ localTime(entry.time) }}</time>
        <span :class="['log-level', entry.level]">{{ entry.level === 'warning' ? '提示' : '信息' }}</span><span>{{ entry.message }}</span>
@@ -548,7 +553,7 @@ onUnmounted(() => {
    </template>
   </main>
 
-  <dialog v-if="cookieToolsAvailable" ref="cookieDialog" class="modal cookie-dialog" aria-labelledby="cookie-dialog-title"
+  <dialog v-if="cookieToolsAvailable" ref="cookieDialog" class="modal fd-alert cookie-dialog" aria-labelledby="cookie-dialog-title"
    aria-describedby="cookie-dialog-detail">
    <h2 id="cookie-dialog-title">清除 Flash Cookies</h2>
    <p id="cookie-dialog-detail" class="muted-copy">{{ flashCleanupDetail }}清除后，旧 Flash 应用的网站偏好和本地存档可能丢失。</p>
@@ -558,36 +563,6 @@ onUnmounted(() => {
    </div>
   </dialog>
 
-  <dialog ref="proxyDialog" class="modal proxy-dialog" aria-labelledby="proxy-dialog-title"
-   @click.self="closeProxyEditor" @cancel="cancelProxyDialog" @close="onProxyDialogClose">
-   <div class="modal-content">
-    <div class="section-topline">
-     <h2 id="proxy-dialog-title">{{ form.id ? '编辑代理' : '添加代理' }}</h2>
-     <button class="icon-button" :disabled="busy" aria-label="关闭对话框" @click="closeProxyEditor"><Icon name="close" /></button>
-    </div>
-    <form @submit.prevent="saveProxy">
-     <label for="proxy-name">配置名称</label>
-     <input id="proxy-name" v-model="form.name" required maxlength="80" placeholder="例如：开发专用代理" autofocus />
-     <fieldset>
-      <legend>代理类型</legend>
-      <div class="protocol-selector">
-       <label v-for="protocol in ['http', 'https', 'socks5']" :key="protocol" :class="{ chosen: form.protocol === protocol }">
-        <input v-model="form.protocol" type="radio" name="protocol" :value="protocol" />{{ protocol.toUpperCase() }}
-       </label>
-      </div>
-     </fieldset>
-     <div class="host-port">
-      <div><label for="proxy-host">代理地址</label><input id="proxy-host" v-model="form.host" required maxlength="253" placeholder="IPv4 或域名" autocomplete="off" /></div>
-      <div><label for="proxy-port">端口</label><input id="proxy-port" v-model.number="form.port" type="number" min="1" max="65535" required /></div>
-     </div>
-     <p class="field-note">地址只填写 IPv4 或域名。保存配置时不发起连接。</p>
-     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-     <div class="modal-actions">
-      <button type="button" class="button" :disabled="busy" @click="closeProxyEditor">取消</button>
-      <button type="submit" class="button primary" :disabled="busy">{{ busy ? '正在保存…' : '保存配置' }}</button>
-     </div>
-    </form>
-   </div>
-  </dialog>
+  <ProxyEditor ref="proxyDialog" :busy="busy" :error="error" @close="onProxyDialogClose" @save="saveProxy" />
  </div>
 </template>
