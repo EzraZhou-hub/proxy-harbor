@@ -30,6 +30,8 @@ Go 版本以 [go.mod](go.mod) 为准，当前至少为 1.26。使用 Wails CLI 3
 
 ## 构建守护与桌面
 
+产品版本以 [Wails 配置](build/config.yml) 的 `info.version` 为准。修改版本时同步更新 Windows 版本资源、前端包和锁文件的根版本。仓库根目录执行 `./scripts/check-version.ps1` 可单独核对，`build.ps1` 和调用它的发行流程也执行这项检查。
+
 守护程序的 SHA-256 和原生源文件摘要记录在 [approved_guardian.json](internal/session/approved_guardian.json)。守护 EXE 随安装包分发。使用已有的同版发行件时，先核对守护程序 SHA-256，再将其放到本次构建的输出目录。默认是 `app\proxy-harbor\bin\`，可通过 `-BinDir` 选择其他项目内目录。
 
 开发原生代码时，可在仓库根目录用本机 Visual Studio 的路径单独生成候选守护程序。

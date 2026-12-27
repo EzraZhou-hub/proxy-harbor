@@ -2,7 +2,7 @@
 
 Proxy Harbor 是面向官方 Claude Desktop 的 Windows x64 会话保护工具。默认以当前 Windows 账户接管 Claude，沿用原来的登录和配置以及现有的 v2rayN 全局模式和 TUN。守护程序通过 Windows Filtering Platform（WFP）限制受管镜像的公网直连，并在启动前和运行中核验代理公网 IPv4。
 
-**当前版本 1.5.0** · [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) · [开发与构建](app/proxy-harbor/README.md) · [文档索引](docs/README.md) · [MIT 许可证](LICENSE)
+**当前版本 1.5.1** · [子进程扩容和保护策略](docs/claude-child-process-capacity.md) · [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) · [开发与构建](app/proxy-harbor/README.md) · [文档索引](docs/README.md) · [MIT 许可证](LICENSE)
 
 ## 安装条件
 
@@ -13,13 +13,13 @@ Proxy Harbor 是面向官方 Claude Desktop 的 Windows x64 会话保护工具�
 
 ## 安装、升级与卸载
 
-在 [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) 查看已发布的资产。1.5.0 的 Windows x64 安装包名为 `Proxy-Harbor-1.5.0-win-x64-setup.exe`。从源码打包时，安装包与同名 `.sha256` 生成在 `app/proxy-harbor/bin/release-1.5.0/`。
+在 [GitHub Releases](https://github.com/EzraZhou-hub/proxy-harbor/releases) 查看已发布的资产。1.5.1 的 Windows x64 安装包名为 `Proxy-Harbor-1.5.1-win-x64-setup.exe`。从源码打包时，安装包与同名 `.sha256` 生成在 `app/proxy-harbor/bin/release-<版本号>/`。
 
 安装包未签名。下载安装包和校验文件后，可以用 PowerShell 对比两条命令输出的 SHA-256。
 
 ```powershell
-Get-FileHash .\Proxy-Harbor-1.5.0-win-x64-setup.exe -Algorithm SHA256
-Get-Content .\Proxy-Harbor-1.5.0-win-x64-setup.exe.sha256
+Get-FileHash .\Proxy-Harbor-1.5.1-win-x64-setup.exe -Algorithm SHA256
+Get-Content .\Proxy-Harbor-1.5.1-win-x64-setup.exe.sha256
 ```
 
 运行安装包后，从开始菜单打开 Proxy Harbor。默认安装路径为 `C:\Program Files\Proxy Harbor`。
@@ -45,7 +45,16 @@ Get-Content .\Proxy-Harbor-1.5.0-win-x64-setup.exe.sha256
 | 本机服务和 IPv6 | 常态规则为本机预览保留回环例外，阻断受管镜像的非回环直接连接。停止或保护失效时，紧急规则覆盖回环。 |
 | 系统 DNS | 会话期间临时限制 Windows DNS 服务的出站，并全机阻断 53、853、5353（mDNS）、5355（LLMNR）、137（NetBIOS）与 3544（Teredo）端口的双栈出站。其他应用的域名解析可能受影响，正常结束或恢复会话时会清理临时规则。应用经 HTTPS 隧道发起的 DoH 仍取决于网关的目标策略。 |
 
-启动前必须通过一轮出口核验，实测 IPv4 要与保存值一致。运行中约每 10 秒核验一次，每轮最多尝试两个 HTTPS 站点。核验失败后约 4 秒复核，连续三轮失败或距上次成功核验满 60 秒会断开。测到的出口与固定值不符时立即阻断。
+启动前必须通过一轮出口核验，实测 IPv4 要与保存值一致。当前账户接管模式下，1.5.0 正常运行时约每 10 秒发起一轮，1.5.1 改为约每 5 秒。每站超时预算仍为 5 秒，首站失败后再尝试备用站。上一轮未结束时不会并发发起下一轮。
+
+1.5.0 测到出口 IP 不匹配时会请求阻断，保留进程并复核。**1.5.1** 遇到下列情况会立即请求阻断并强制终止本次受管进程树，排查后需要重新启动会话。未保存的工作可能丢失。
+
+- 核验得到的公网 IPv4 与固定 IP 不符，或同一轮两个检测站点均失败。
+- 连接限制或 DNS 保护核验失败，或无法确认紧急阻断覆盖受管程序。
+
+代理端口暂时不可用或 TUN 重建时，守护程序会阻断连接、保留进程，重新核对代理、路由、出口和规则后自动恢复。等待期间若出现上述严重故障，仍会结束会话。只有首站失败、备用站核对通过时可以继续使用。其他可重试错误保留约 4 秒后复查、连续三轮失败或距上次成功核验满 60 秒触发保护的规则。
+
+5 秒是正常探测间隔。从网络发生变化到完成阻断还受探测耗时和系统负载影响。诊断页显示「需要恢复」时，请检查残留进程并点击「核对并恢复限制」。
 
 出口核验观测的是**指定代理的探测路径**。v2rayN 的各目标转发方式取决于用户的全局模式及节点配置。真实 Claude Code 兼容性、WSL/Docker 等独立服务的网络路径、外部浏览器回调和 Cowork 仍需分别验证。
 
@@ -61,7 +70,7 @@ Get-Content .\Proxy-Harbor-1.5.0-win-x64-setup.exe.sha256
 数据目录默认为 `%APPDATA%\ProxyHarbor`，启动前可通过 `PROXY_HARBOR_DATA_DIR` 指定。配置保存在 `config.json`，会话文件在 `sessions\<会话 ID>\` 下。
 
 - `status.json` 记录会话状态、停止原因和上次通过核验的时间。
-- `exit-check.json` 记录最近一轮的探测站点、耗时和错误阶段，`exit-failure.json` 保留最近一次失败。
+- `exit-check.json` 记录最近一轮的探测站点、耗时和错误阶段，并保留最近六轮摘要，`exit-failure.json` 保留最近一次失败。
 
 「诊断与日志」可以导出报告。报告包含本机地址和应用路径，公开分享前可先删去与问题无关的本机信息。配置无法加载时，界面提供重新读取和「备份并重置配置」。
 
@@ -77,6 +86,8 @@ Get-Content .\Proxy-Harbor-1.5.0-win-x64-setup.exe.sha256
 | [构建脚本](scripts/) | 开发、编译、测试和 NSIS 打包 |
 | [文档索引](docs/README.md) | 当前实现、版本记录与早期 P0 研究 |
 | [开发与测试约束](AGENTS.md) | 实验授权范围和项目维护记录 |
+
+1.5.1 支持子程序路径表与进程列表按需扩容。若需回退到 1.5.0，请先用 1.5.1 结束会话并确认限制已清理。1.5.0 无法读取超过 128 条路径的会话清单。
 
 1.5.0 更新了[界面和图标](docs/ui26-assets.md)，并包含[应用更新后的会话恢复修复](docs/msix-update-recovery.md)。升级后若任务栏仍保留旧图标，可以取消固定，再从开始菜单重新固定。
 

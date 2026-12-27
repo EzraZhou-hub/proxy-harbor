@@ -7,6 +7,8 @@
 | 主题 | 记录 |
 | --- | --- |
 | 现有功能与保护范围 | [当前需求与实现范围](current-requirements.md) |
+| 1.5.1 已发布 | [子进程容量、恢复与压力测试](claude-child-process-capacity.md) |
+| 1.5.0 已发布 | [界面和图标](ui26-assets.md)、[应用更新后恢复](msix-update-recovery.md) |
 | 未发布 子进程 IP/DNS/IPv6 | [子进程保护审计与本机验证清单](ip-dns-child-protection-audit.md) |
 | 1.2.6 / 1.2.3 / 1.2.2 固定出口与超时策略 | [出口核验、补测和验证结果](exit-probe-tolerance.md) |
 | 1.2.1 本地预览 | [回环例外与 WFP 边界](loopback-preview-fix.md) |

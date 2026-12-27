@@ -113,10 +113,10 @@ const sessionChecks = computed(() => {
  const dns = statusIssue.value ? '状态未知' : managed.value?.dns === 'system_blocked' ? '全机临时限制' : managed.value?.dns === 'restored' ? '限制已解除' : '待启动'
  return [
   {id:'exit',name:'代理出口',state:holding ? heldProbe : active ? (exitRetrying.value ? '正在复核' : managed.value?.proxyExit ? '已核对' : '待核对') : '未运行',
-   detail:holding ? (probeStopped ? managed.value?.detail : '阻断期间继续核验。两个站点均失败时结束受管进程树。') : active ? `上次核验通过的出口 ${managed.value?.proxyExit || '待核对'}。出口不匹配时立即阻断。两个站点均失败时断网并结束受管进程树。` : '启动前和运行中核对指定代理的公网 IPv4 出口。'},
+   detail:holding ? (probeStopped ? managed.value?.detail : '阻断期间继续核验。出口不符或同轮两站均失败时强制终止受管进程树。') : active ? `上次核验通过的出口 ${managed.value?.proxyExit || '待核对'}。出口不符或同轮两站均失败时立即阻断并强制终止受管进程树。` : '启动前和运行中核对指定代理的公网 IPv4 出口。'},
    {id:'rules',name:'连接限制',
     state:exitBlockRetained.value ? '阻断已保留' : holding ? '正在核对' : active && (managed.value?.filterCount ?? 0)>0 ? '已安装' : '未运行',
-    detail:holding || exitBlockRetained.value ? managed.value?.detail : active ? `本次 ${managed.value?.filterCount} 条限制，只允许指定代理入口；IPv6 和 UDP 阻断。` : '启动应用前安装独立限制，故障时先阻断再终止。'},
+    detail:holding || exitBlockRetained.value ? managed.value?.detail : active ? `本次 ${managed.value?.filterCount} 条限制，只允许指定代理入口。IPv6 和 UDP 阻断。` : '代理或 TUN 短暂中断时阻断等待。规则失效或无法确认阻断时强制终止受管进程树。'},
   {id:'dns',name:'系统 DNS',state:dns,detail:'保护期间限制全机传统 DNS 和 Windows DNS 服务出站。异常残留可在概览执行恢复。'},
  ]
 })
@@ -497,12 +497,21 @@ onUnmounted(() => {
       <div v-if="managed.v2rayNHTTPPort"><dt>会话 HTTP 入口</dt><dd class="mono">127.0.0.1:{{ managed.v2rayNHTTPPort }}</dd></div>
       <div v-if="managed.lastExitSuccessAt"><dt>上次核验通过</dt><dd>{{ localDateTime(managed.lastExitSuccessAt) }}</dd></div>
       <div><dt>会话状态更新</dt><dd>{{ managed.updatedAt ? localDateTime(managed.updatedAt) : '暂无记录' }}</dd></div>
+      <div v-if="managed.componentCapacity"><dt>子程序路径</dt><dd>累计 {{ managed.componentImages ?? 0 }} 条 · 已核验 {{ managed.verifiedImages ?? 0 }} 条 · 扩容 {{ managed.componentGrowths ?? 0 }} 次</dd></div>
+      <div v-if="managed.jobPeak"><dt>受管进程</dt><dd>最近扫描 {{ managed.jobMembers ?? 0 }} 个 · 观测峰值 {{ managed.jobPeak }} 个 · 扩容 {{ managed.jobGrowths ?? 0 }} 次</dd></div>
+      <div v-if="managed.firstComponentStage"><dt>首次组件异常</dt><dd><code>{{ managed.firstComponentStage }}</code> · Windows {{ managed.firstComponentError }}</dd></div>
+      <div v-if="managed.forcedStopReason"><dt>强制终止原因</dt><dd><code>{{ managed.forcedStopReason }}</code></dd></div>
+      <div v-if="managed.jobTerminateError"><dt>直接终止进程树失败</dt><dd>Windows {{ managed.jobTerminateError }}</dd></div>
+      <div v-if="managed.blockError"><dt>紧急阻断未确认</dt><dd>Windows {{ managed.blockError }}</dd></div>
       <div><dt>状态代码</dt><dd><code>{{ managed.reason || '暂无记录' }}</code><span v-if="managed.error"> · Windows {{ managed.error }}</span></dd></div>
      </dl>
      <details v-if="managed?.directory" class="log-detail">
       <summary>查看会话文件与阻断详情</summary>
       <dl class="diagnostic-facts">
        <div><dt>会话目录</dt><dd><code>{{ managed.directory }}</code></dd></div>
+       <div v-if="managed.componentCapacity"><dt>路径清单</dt><dd><code>component-rules.txt</code> · 当前容量 {{ managed.componentCapacity }} 条</dd></div>
+       <div v-if="managed.jobPeak"><dt>最近核验耗时</dt><dd>扫描 {{ managed.componentScanMs ?? 0 }} ms · 规则 {{ managed.verifyRulesMs ?? 0 }} ms · 列表重试累计 {{ managed.jobListRetries ?? 0 }} 次</dd></div>
+       <div v-if="managed.blockTransactionMs"><dt>最近阻断事务</dt><dd>{{ managed.blockTransactionMs }} ms</dd></div>
        <div v-if="managed.unexpectedPeerPid"><dt>异常 TCP 对端</dt><dd>PID {{ managed.unexpectedPeerPid }} · {{ managed.unexpectedPeerFamily === 2 ? 'IPv4' : 'IPv6' }} · 端口 {{ managed.unexpectedPeerPort }}</dd></div>
        <div v-if="managed.blockedAt"><dt>最近阻断</dt><dd>{{ localDateTime(managed.blockedAt) }} · {{ managed.blockDirection === 'outbound' ? '出站' : '入站' }} · {{ managed.blockedProtocol === 17 ? 'UDP' : managed.blockedProtocol === 6 ? 'TCP' : '协议号 ' + managed.blockedProtocol }}<span v-if="managed.blockedRemotePort"> · 对端端口 {{ managed.blockedRemotePort }}</span> · WFP 规则 {{ managed.blockedFilterId }}</dd></div>
       </dl>

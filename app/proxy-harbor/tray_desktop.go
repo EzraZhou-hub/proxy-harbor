@@ -211,6 +211,9 @@ func badgeOf(status domain.ManagedSession) string {
 	case "failed":
 		return "启动失败"
 	case "stopped":
+		if status.ForcedStopReason != "" {
+			return "保护异常，受管进程已退出"
+		}
 		return "会话已停止"
 	}
 	return "未启动保护"

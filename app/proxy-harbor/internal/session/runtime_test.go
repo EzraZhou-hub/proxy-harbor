@@ -5,9 +5,41 @@ import (
 	"os"
 	"path/filepath"
 	"proxyharbor/internal/domain"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestForcedStopDetail(t *testing.T) {
+	var s domain.ManagedSession
+	if err := json.Unmarshal([]byte(`{"state":"blocking","forcedStopReason":"exit_mismatch","jobTerminateError":5,"blockError":2150760451}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.JobTerminateError != 5 || s.BlockError != 2150760451 {
+		t.Fatal("lost error diagnostics")
+	}
+	for state, want := range map[string]string{
+		"blocking":         "正在确认退出",
+		"cleanup_required": "核对并恢复限制",
+		"stopped":          "受管进程树已退出",
+	} {
+		s.State = state
+		if state == "stopped" {
+			s.BlockError = 0
+		} else {
+			s.BlockError = 2150760451
+		}
+		got := forcedStopDetail(s)
+		if !strings.Contains(got, want) || !strings.Contains(got, "固定 IP 不符") ||
+			(state != "stopped" && (!strings.Contains(got, "阻断未确认") || strings.Contains(got, "已退出"))) {
+			t.Fatalf("%s: %q", state, got)
+		}
+	}
+	s.ForcedStopReason = ""
+	if forcedStopDetail(s) != "" {
+		t.Fatal("legacy sessions must retain their own reason")
+	}
+}
 
 func TestRejectProtectedAndUnrelatedExecutables(t *testing.T) {
 	folder := t.TempDir()
@@ -48,6 +80,24 @@ func TestCoworkStopWarningDoesNotRequireSessionRecovery(t *testing.T) {
 	s := readSessionState(dir)
 	if s.State != "stopped" || s.CoworkStopError != 1307 || s.Reason != "user_stopped" {
 		t.Fatalf("service warning must not block the next session: %+v", s)
+	}
+}
+
+func TestCapacityDiagnosticsSurviveCleanup(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"state":"stopped","reason":"user_stopped","filterCount":0,"componentImages":2048,
+		"componentCapacity":2048,"verifiedImages":2047,"componentGrowths":4,"jobMembers":257,"jobPeak":300,
+		"jobGrowths":1,"jobListRetries":1,"firstComponentStage":"journal_write","firstComponentError":32}`)
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runtime{current: dir, helper: "absent", components: 1}
+	s := r.Status()
+	if s.State != "stopped" || s.ComponentCount != 1 || s.ComponentImages != 2048 ||
+		s.ComponentCapacity != 2048 || s.VerifiedImages != 2047 || s.ComponentGrowths != 4 ||
+		s.JobMembers != 257 || s.JobPeak != 300 || s.JobGrowths != 1 || s.JobListRetries != 1 ||
+		s.FirstComponentStage != "journal_write" || s.FirstComponentError != 32 {
+		t.Fatalf("lost capacity information or confused it with root images: %+v", s)
 	}
 }
 

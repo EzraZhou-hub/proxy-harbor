@@ -16,6 +16,10 @@ typedef struct {
     const wchar_t *image, *package;
     DWORD root_pid, session;
     const char *prepare_stage;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *members;
+    DWORD member_capacity, member_count, member_peak, member_growths, member_retries;
+    const char *failure_stage;
+    BOOL (*scan_cancelled)(void);
 } CLAUDE_TAKEOVER;
 
 DWORD ClaudeTakeoverBind(CLAUDE_TAKEOVER *state, const wchar_t *record, const wchar_t *image,

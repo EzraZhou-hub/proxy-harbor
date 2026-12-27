@@ -107,6 +107,9 @@ test('diagnostics distinguish an exit retry from an expired verification', async
  let state = {
   available: true, state: 'monitoring', applicationId: 'fixture', reason: 'proxy_only',
   directory: 'fixture', proxyExit: '1.1.1.1', lastExitSuccessAt: '2026-11-26T03:42:00Z',
+  componentImages: 129, verifiedImages: 129, componentGrowths: 1, componentCapacity: 256,
+  jobMembers: 257, jobPeak: 300, jobGrowths: 1, firstComponentStage: 'journal_write', firstComponentError: 32,
+  forcedStopReason: '', jobTerminateError: 0, blockError: 0,
   exitState: 'retrying', exitFailures: 2, exitFailureLimit: 3, exitStopCause: '',
   detail: '本轮出口核验失败，正在复核固定代理出口（2/3 轮）。',
  }
@@ -119,11 +122,24 @@ test('diagnostics distinguish an exit retry from an expired verification', async
  await page.getByRole('button', { name: '诊断与日志', exact: true }).click()
  await expect(page.getByText('正在复核出口', { exact: true })).toBeVisible()
  await expect(page.getByText('上次核验通过', { exact: true })).toBeVisible()
+ await expect(page.getByText('累计 129 条 · 已核验 129 条 · 扩容 1 次')).toBeVisible()
+ await expect(page.getByText('最近扫描 257 个 · 观测峰值 300 个 · 扩容 1 次')).toBeVisible()
+ await expect(page.getByText('journal_write', { exact: true })).toBeVisible()
  state = {
   ...state, state: 'stopped', exitState: 'failed', reason: 'exit_unverified',
   exitStopCause: 'verification_expired', detail: '距上次成功核验已满 60 秒，已触发断开。',
  }
  await expect(page.getByText('距上次成功核验已满 60 秒，已触发断开。', { exact: true })).toBeVisible()
+ state = {
+  ...state, state: 'cleanup_required', reason: 'blocking_not_confirmed', forcedStopReason: 'exit_mismatch',
+  jobTerminateError: 5, blockError: 2150760451, exitState: 'mismatch', exitStopCause: '',
+  detail: '代理出口与固定 IP 不符。紧急阻断未确认。已请求强制终止，尚未确认清理完成。',
+ }
+ await expect(page.getByText('强制终止原因', { exact: true })).toBeVisible()
+ await expect(page.getByText('exit_mismatch', { exact: true })).toBeVisible()
+ await expect(page.getByText('Windows 2150760451', { exact: true })).toBeVisible()
+ await expect(page.getByText('Windows 5', { exact: true })).toBeVisible()
+ await expect(page.getByText('阻断已保留', { exact: true })).toHaveCount(0)
 })
 
 test('saving new settings keeps the active session values visible', async ({ page }) => {

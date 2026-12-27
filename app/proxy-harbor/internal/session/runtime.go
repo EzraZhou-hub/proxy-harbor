@@ -189,6 +189,9 @@ func (r *Runtime) statusLocked() domain.ManagedSession {
 	} else if s.State == "cleanup_required" && s.Detail == "" {
 		s.Detail = "无法确认会话已清理，请核对并恢复。"
 	}
+	if detail := forcedStopDetail(s); detail != "" {
+		s.Detail = detail
+	}
 	if s.CoworkStopError != 0 && (s.State == "stopped" || s.State == "cleanup_required" || s.State == "failed") {
 		s.Detail += fmt.Sprintf(" 未确认 Cowork 服务已退出（错误 %d），请查看 cowork-service.json。", s.CoworkStopError)
 	}
@@ -455,6 +458,39 @@ func (r *Runtime) Recover() (domain.ManagedSession, error) {
 	return s, r.invoke("recover", r.current)
 }
 
+func forcedStopDetail(s domain.ManagedSession) string {
+	var cause string
+	switch s.ForcedStopReason {
+	case "exit_mismatch":
+		cause = "代理出口与固定 IP 不符。"
+	case "exit_unverified":
+		cause = "同一轮的两个出口检测站点均失败。"
+	case "policy_changed", "takeover_resume_policy_failed":
+		cause = "无法确认连接限制规则完整。"
+	case "dns_guard_failed":
+		cause = "DNS 保护核验失败。"
+	case "blocking_not_confirmed":
+		cause = "无法确认紧急阻断生效。"
+	case "component_block_unconfirmed":
+		cause = "无法确认所有受管子程序均已阻断。"
+	default:
+		return ""
+	}
+	if s.BlockError != 0 && s.ForcedStopReason != "blocking_not_confirmed" {
+		cause += "紧急阻断未确认。"
+	}
+	switch s.State {
+	case "blocking":
+		return cause + "已请求强制终止受管进程树，正在确认退出。"
+	case "stopped":
+		return cause + "受管进程树已退出。请排查原因后重新启动会话。"
+	case "cleanup_required":
+		return cause + "已请求强制终止，尚未确认清理完成。请检查残留进程并点击「核对并恢复限制」。"
+	}
+	return ""
+}
+
+// Sessions created by older guardians can still report a hold for these faults.
 var holdingReasonText = map[string]string{
 	"cowork_identity_failed":          "无法确认 Cowork 服务身份或网络限制。已保留阻断，正在重新核对。",
 	"takeover_rechecking":             "正在阻断 Claude 的连接并复查本次会话。",
@@ -474,7 +510,7 @@ var holdingReasonText = map[string]string{
 	"policy_changed":                  "连接限制发生变化，守护正在阻断并复查规则。",
 	"monitor_unavailable":             "无法读取连接阻断记录。阻断保留，守护会继续复查。",
 	"component_coverage_failed":       "部分子进程的网络限制尚未确认。已保留现有规则，守护程序会继续核验。",
-	"component_limit_reached":         "受管组件数量已达到上限，新增程序可能未受限制。已保留现有规则，守护程序会继续复查。",
+	"component_limit_reached":         "进程列表或路径表扩容所需资源不足。已保留现有规则，新增程序的限制尚未确认，守护程序会继续复查。",
 }
 
 var reasonText = map[string]string{

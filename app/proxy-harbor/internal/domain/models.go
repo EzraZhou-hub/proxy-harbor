@@ -100,6 +100,22 @@ type ManagedSession struct {
 	GuardianCreated      uint64 `json:"guardianCreated"`
 	FilterCount          int    `json:"filterCount"`
 	ComponentCount       int    `json:"componentCount"`
+	ComponentImages      uint32 `json:"componentImages,omitempty"`
+	VerifiedImages       uint32 `json:"verifiedImages,omitempty"`
+	ComponentCapacity    uint32 `json:"componentCapacity,omitempty"`
+	ComponentGrowths     uint32 `json:"componentGrowths,omitempty"`
+	JobMembers           uint32 `json:"jobMembers,omitempty"`
+	JobPeak              uint32 `json:"jobPeak,omitempty"`
+	JobGrowths           uint32 `json:"jobGrowths,omitempty"`
+	JobListRetries       uint32 `json:"jobListRetries,omitempty"`
+	FirstComponentStage  string `json:"firstComponentStage,omitempty"`
+	FirstComponentError  uint32 `json:"firstComponentError,omitempty"`
+	ForcedStopReason     string `json:"forcedStopReason,omitempty"`
+	JobTerminateError    uint32 `json:"jobTerminateError,omitempty"`
+	BlockError           uint32 `json:"blockError,omitempty"`
+	ComponentScanMS      uint64 `json:"componentScanMs,omitempty"`
+	VerifyRulesMS        uint64 `json:"verifyRulesMs,omitempty"`
+	BlockTransactionMS   uint64 `json:"blockTransactionMs,omitempty"`
 	ProxyExit            string `json:"proxyExit"`
 	ExpectedProxyIPv4    string `json:"expectedProxyIPv4"`
 	V2rayNHTTPPort       int    `json:"v2rayNHTTPPort"`

@@ -1,6 +1,7 @@
 param([switch]$Check, [switch]$E2E, [string]$BinDir='bin')
 $ErrorActionPreference = 'Stop'
 $projectDirectory = Join-Path $PSScriptRoot '..\app\proxy-harbor'
+& (Join-Path $PSScriptRoot 'check-version.ps1')
 $repositoryDirectory = Split-Path -Parent $PSScriptRoot
 $env:npm_config_cache = Join-Path $repositoryDirectory '.cache\npm'
 $env:GOTMPDIR=Join-Path $repositoryDirectory '.cache\review-go-tmp'

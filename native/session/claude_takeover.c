@@ -5,6 +5,8 @@
 #include "claude_msix.h"
 #include <sddl.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <stddef.h>
 #include <tlhelp32.h>
 #include <userenv.h>
 #include <wchar.h>
@@ -394,18 +396,60 @@ static BOOL same_user_session(CLAUDE_TAKEOVER *state, HANDLE process) {
            WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
 }
 
-typedef union {
-    JOBOBJECT_BASIC_PROCESS_ID_LIST list;
-    ULONG_PTR storage[258];
-} JOB_MEMBERS;
+#define JOB_INITIAL_MEMBERS 256u
+#define JOB_LIST_BYTES (1024u * 1024u)
+#define JOB_RETRY_MS 200u
 
-static DWORD job_members(HANDLE job, JOB_MEMBERS *members) {
-    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, members, sizeof(*members), NULL))
-        return GetLastError();
-    if (members->list.NumberOfAssignedProcesses != members->list.NumberOfProcessIdsInList ||
-        members->list.NumberOfProcessIdsInList > 256)
-        return ERROR_MORE_DATA;
-    return ERROR_SUCCESS;
+// The supervisor is the sole reader. Keep the snapshot allocation for
+// both scans and successor selection; never consume a partial result.
+static DWORD job_members(CLAUDE_TAKEOVER *state) {
+    const DWORD header = (DWORD)offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    const DWORD max_count = (JOB_LIST_BYTES - header) / (DWORD)sizeof(ULONG_PTR);
+    ULONGLONG start = GetTickCount64();
+    DWORD capacity = state->member_capacity ? state->member_capacity : JOB_INITIAL_MEMBERS;
+    state->failure_stage = "job_members";
+    for (unsigned attempt = 0; attempt < 12; ++attempt) {
+        if (state->scan_cancelled && state->scan_cancelled())
+            return ERROR_CANCELLED;
+        if (attempt && GetTickCount64() - start >= JOB_RETRY_MS)
+            return ERROR_TIMEOUT;
+        if (capacity > max_count)
+            return ERROR_NOT_ENOUGH_MEMORY;
+        DWORD bytes = header + capacity * (DWORD)sizeof(ULONG_PTR);
+        if (capacity != state->member_capacity) {
+            void *next = realloc(state->members, bytes);
+            if (!next)
+                return ERROR_OUTOFMEMORY;
+            if (state->member_capacity)
+                ++state->member_growths;
+            state->members = next;
+            state->member_capacity = capacity;
+        }
+        JOBOBJECT_BASIC_PROCESS_ID_LIST *list = state->members;
+        DWORD needed = 0;
+        if (QueryInformationJobObject(state->job, JobObjectBasicProcessIdList, list, bytes, NULL)) {
+            DWORD count = list->NumberOfProcessIdsInList;
+            needed = list->NumberOfAssignedProcesses;
+            if (count > capacity || count > needed)
+                return ERROR_INVALID_DATA;
+            if (count == needed) {
+                state->member_count = count;
+                if (count > state->member_peak)
+                    state->member_peak = count;
+                state->failure_stage = NULL;
+                return 0;
+            }
+        } else {
+            DWORD error = GetLastError();
+            if (error != ERROR_MORE_DATA && error != ERROR_INSUFFICIENT_BUFFER && error != ERROR_BAD_LENGTH)
+                return error;
+        }
+        ++state->member_retries;
+        if (capacity == max_count)
+            return ERROR_NOT_ENOUGH_MEMORY;
+        capacity = min(max_count, max(capacity * 2, needed));
+    }
+    return ERROR_TIMEOUT;
 }
 
 // Only members of the original Job are eligible. A top-level window is a
@@ -429,14 +473,19 @@ static BOOL CALLBACK rank_window(HWND window, LPARAM context) {
 
 DWORD ClaudeTakeoverSuccessor(CLAUDE_TAKEOVER *state, HANDLE *successor) {
     *successor = NULL;
-    JOB_MEMBERS members;
-    DWORD error = job_members(state->job, &members);
+    DWORD error = job_members(state);
     if (error)
         return error;
-    JOBOBJECT_BASIC_PROCESS_ID_LIST *list = &members.list;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *list = state->members;
     unsigned best = 0;
     BOOL ambiguous = FALSE;
     for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+        if (state->scan_cancelled && state->scan_cancelled()) {
+            if (*successor)
+                CloseHandle(*successor);
+            *successor = NULL;
+            return ERROR_CANCELLED;
+        }
         DWORD pid = (DWORD)list->ProcessIdList[i];
         if (pid == state->root_pid)
             continue;
@@ -462,6 +511,7 @@ DWORD ClaudeTakeoverSuccessor(CLAUDE_TAKEOVER *state, HANDLE *successor) {
         CloseHandle(candidate);
     }
     if (ambiguous) {
+        state->failure_stage = "successor_conflict";
         CloseHandle(*successor);
         *successor = NULL;
         return ERROR_MORE_DATA;
@@ -514,18 +564,21 @@ static void report_component(const wchar_t *folder, DWORD pid, const wchar_t *pa
 // outside this Job. Check the open handle before using its image for policy.
 DWORD ClaudeTakeoverScan(CLAUDE_TAKEOVER *state, const wchar_t *folder,
                          DWORD (*cover)(const wchar_t *, BOOL *)) {
-    JOB_MEMBERS members;
-    DWORD error = job_members(state->job, &members);
+    DWORD error = job_members(state);
     if (error)
         return error;
     DWORD first_failure = 0;
-    for (DWORD i = 0; i < members.list.NumberOfProcessIdsInList; ++i) {
-        DWORD pid = (DWORD)members.list.ProcessIdList[i];
+    for (DWORD i = 0; i < state->member_count; ++i) {
+        if (state->scan_cancelled && state->scan_cancelled())
+            return first_failure ? first_failure : ERROR_CANCELLED;
+        DWORD pid = (DWORD)state->members->ProcessIdList[i];
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
         if (!process) {
             DWORD open_error = GetLastError();
-            if (open_error != ERROR_INVALID_PARAMETER && !first_failure)
+            if (open_error != ERROR_INVALID_PARAMETER && !first_failure) {
+                state->failure_stage = "process_open";
                 first_failure = open_error;
+            }
             continue;
         }
         error = 0;
@@ -554,8 +607,10 @@ DWORD ClaudeTakeoverScan(CLAUDE_TAKEOVER *state, const wchar_t *folder,
         }
         CloseHandle(process);
         // Continue covering other members even if one cannot be verified.
-        if (error && !first_failure)
+        if (error && !first_failure) {
+            state->failure_stage = error == ERROR_INVALID_OWNER ? "process_identity" : "process_check";
             first_failure = error;
+        }
     }
     return first_failure;
 }
@@ -761,6 +816,9 @@ DWORD ClaudeTakeoverStop(CLAUDE_TAKEOVER *state) {
 }
 
 void ClaudeTakeoverRelease(CLAUDE_TAKEOVER *state) {
+    free(state->members);
+    state->members = NULL;
+    state->member_capacity = 0;
     if (state->job_changed) {
         CloseHandle(state->job_changed);
         state->job_changed = NULL;

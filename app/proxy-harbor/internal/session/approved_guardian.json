@@ -6,11 +6,11 @@
   "quarantined": false,
   "scope": "Windows x64 PH8 current-user Claude takeover through existing v2rayN HTTP and TUN, image plus SID WFP rules. CoworkVMService is checked only during shutdown. PH6 dedicated HTTPS and legacy session recovery retained. Claude runtime acceptance is pending.",
   "evidenceBundle": "",
-  "guardianSha256": "cf717cbf37270159e67b198d4224bf71adfd26382d42ceeddb16ff407c85c69a",
+  "guardianSha256": "e001dc796e37508ac96bf63b843cd4923b268d65fce9b8f2a5962b8ed2272c0e",
   "sourceHashes": [
     {
       "path": "native/session/guardian.c",
-      "sha256": "ae7f0a86d9b9c0933b43d90970421a9584b8f7a5c8ce7f292299a4ce29163a36"
+      "sha256": "e1e8dba437fde1934e030bfec635819a974dca7039418fa5d88a02cd005e96eb"
     },
     {
       "path": "native/session/account.c",
@@ -46,11 +46,11 @@
     },
     {
       "path": "native/session/claude_takeover.c",
-      "sha256": "5eed694a2c1a714aa63655dd481dd06820b6ac3366a359fefd5247eb24d3f614"
+      "sha256": "55655e5f0b792cd103f6430f8ada59bacf979247a1dbee35a1e8bc9d0ecb39cb"
     },
     {
       "path": "native/session/claude_takeover.h",
-      "sha256": "fc4b056212343dad400666fb37ad3f42e816677ae65107f27efee287e1fca517"
+      "sha256": "5847d17199160d8eb69dfbf935e9faf6775867ae2275bf9d3209269f8cb34330"
     },
     {
       "path": "native/session/inventory.c",
@@ -65,6 +65,6 @@
       "sha256": "a7267987b93749da34018e1ddfdc0d9c40fd1c6470b0f51a6f70c0a07374db29"
     }
   ],
-  "verification": "windows_x64_retired_component_id_fixture_and_existing_session_recovery_inventory_empty; claude_restart_and_live_update_protection_pending",
-  "releaseEvidence": "docs/msix-update-recovery.md"
+  "verification": "windows_x64_1.5.1_5s_schedule_simulation; offline_guest_11_job_wfp_cases_with_simulated_probe_and_route_inputs_inventory_empty; prior_10s_candidate_2048_paths_300_members; live_app_and_network_acceptance_pending",
+  "releaseEvidence": "docs/claude-child-process-capacity.md"
 }

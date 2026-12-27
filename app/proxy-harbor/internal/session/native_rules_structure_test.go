@@ -34,12 +34,31 @@ func requireContains(t *testing.T, source, needle, why string) {
 	}
 }
 
+func TestTakeoverExitProbeSchedule(t *testing.T) {
+	guardian := nativeSource(t, "guardian.c")
+	for _, fragment := range []string{
+		"#define EXIT_INTERVAL_MS 5000", "#define LEGACY_EXIT_INTERVAL_MS 10000",
+		"current_user ? EXIT_INTERVAL_MS : LEGACY_EXIT_INTERVAL_MS",
+		"exit_snapshot().last_check + interval", ": started + interval",
+		"#define EXIT_ATTEMPT_MS 5000", "#define EXIT_RETRY_MS 4000",
+		"? GetTickCount64() + EXIT_RETRY_MS", "#define EXIT_MAX_AGE_MS 60000",
+		"#define EXIT_FAILURE_LIMIT 3", "current_user && !initial && !success && both_endpoints_failed(report)",
+	} {
+		requireContains(t, guardian, fragment, "normal cadence must stay independent of timeout and failure policy")
+	}
+}
+
 func TestGuardianCoversComponentImages(t *testing.T) {
 	guardian := nativeSource(t, "guardian.c")
 	for _, needle := range []string{
-		"MAX_COMPONENTS 128",
+		"INITIAL_COMPONENTS 128u",
+		"reserve_component()",
+		"find_component(",
+		"index_component(",
+		"verify_component(",
+		"MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH",
 		"image_rule_key",
-		"component_app_ids",
+		"components[index].app_id",
 		"filter_app_id",
 		"scan_components",
 		"add_component",
@@ -76,7 +95,7 @@ func TestRetiredComponentRecovery(t *testing.T) {
 	guardian := nativeSource(t, "guardian.c")
 	for _, fragment := range []string{
 		"current_user && (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND)",
-		"retired_component_id(component_paths[index], &reconstructed_ids[index])",
+		"retired_component_id(entry->path, &entry->app_id)",
 		"BOOL match = owned(filter, slot, r);",
 		"if (!owned(f, slot, r))",
 	} {
@@ -136,6 +155,20 @@ func TestCoworkUsesInstalledFileIdentity(t *testing.T) {
 	}
 }
 
+func TestTakeoverTerminalFaultsAndRecoveryGate(t *testing.T) {
+	guardian := nativeSource(t, "guardian.c")
+	for _, needle := range []string{
+		`force_stop_locked("exit_mismatch")`, `force_stop_locked("exit_unverified")`,
+		"TerminateJobObject(armed_job, 1)", "armed_job = takeover.job",
+		`force_takeover_stop("blocking_not_confirmed")`, `force_takeover_stop("component_block_unconfirmed")`,
+		"emergency ? check_block_rules(FALSE) : apply_takeover_block()",
+		"!exit_health.forced_stop && verified_generation == probe_generation",
+		"*deferred = network_change(proxy_pid)", "stop_requested() || !probe_confirmed()",
+	} {
+		requireContains(t, guardian, needle, "terminal faults must prevent automatic resume of the managed Job")
+	}
+}
+
 func TestJobSupervisionWithoutDebugger(t *testing.T) {
 	worker := nativeSource(t, "claude_takeover.c")
 	guardian := nativeSource(t, "guardian.c")
@@ -147,6 +180,7 @@ func TestJobSupervisionWithoutDebugger(t *testing.T) {
 	for _, needle := range []string{
 		"JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", "AssignProcessToJobObject", "JobObjectAssociateCompletionPortInformation",
 		"JOB_OBJECT_MSG_NEW_PROCESS", "JobObjectBasicProcessIdList", "IsProcessInJob(process, state->job",
+		"job_members(state)", "JOB_INITIAL_MEMBERS", "if (count == needed)", "state->member_retries",
 		"same_user_session(state, process)", "WaitForSingleObject(process, 50) == WAIT_OBJECT_0",
 	} {
 		requireContains(t, worker, needle, "use Job notifications and verify live members")
